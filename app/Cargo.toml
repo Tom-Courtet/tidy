@@ -44,6 +44,10 @@ tidy-wallpaper.workspace = true
 # Jeton du dialogue entre processus (Windows) : 32 octets aléatoires du système.
 getrandom = "0.4"
 
+[build-dependencies]
+# Icône et métadonnées de l'exe Windows (`build.rs`), comme Snappy et Tappy.
+winresource = "0.1.34"
+
 [dev-dependencies]
 tempfile.workspace = true
 
