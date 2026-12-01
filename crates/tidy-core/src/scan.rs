@@ -23,6 +23,7 @@ use crate::category::{
     extension_of,
 };
 use crate::rules::ItemInfo;
+use crate::store::{desktop_file_name, public_twin};
 
 /// Taille maximale lue dans un raccourci ou un lien.
 const MAX_LINK_BYTES: u64 = 64 * 1024;
@@ -69,8 +70,9 @@ pub fn scan_entries(dir: &Path) -> std::io::Result<Vec<DesktopEntry>> {
 /// Éléments de plusieurs dossiers montrés ensemble sur le bureau (celui de
 /// l'utilisateur, puis le bureau public : [`crate::store::desktop_dirs`]), avec
 /// l'indice du dossier de chacun. Le premier dossier doit être lisible ; les suivants
-/// sont facultatifs. Nom en double : le premier dossier l'emporte (les éléments sont
-/// désignés par leur nom).
+/// sont facultatifs. Nom en double : l'élément du bureau public (deuxième dossier)
+/// est désigné par un nom à part ([`public_twin`]), pour être rangé
+/// séparément ; dans les dossiers suivants, le premier l'emporte.
 pub fn scan_desktop_located(dirs: &[PathBuf]) -> std::io::Result<Vec<(DesktopEntry, usize)>> {
     let mut out: Vec<(DesktopEntry, usize)> = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
@@ -79,13 +81,24 @@ pub fn scan_desktop_located(dirs: &[PathBuf]) -> std::io::Result<Vec<(DesktopEnt
             Err(e) if i == 0 => return Err(e),
             Err(_) => continue,
         };
-        for entry in entries {
-            if !out.iter().any(|(e, _)| e.info.name == entry.info.name) {
-                out.push((entry, i));
+        for mut entry in entries {
+            let taken = |name: &str| {
+                let name = name.to_lowercase();
+                out.iter().any(|(e, _)| e.info.name.to_lowercase() == name)
+            };
+            if taken(&entry.info.name) {
+                if i != 1 {
+                    continue;
+                }
+                entry.info.name = public_twin(&entry.info.name);
+                if taken(&entry.info.name) {
+                    continue;
+                }
             }
+            out.push((entry, i));
         }
     }
-    out.sort_by_key(|(e, _)| e.info.name.to_lowercase());
+    out.sort_by_key(|(e, _)| desktop_file_name(&e.info.name).to_lowercase());
     Ok(out)
 }
 
@@ -673,12 +686,14 @@ mod tests {
             .into_iter()
             .map(|(e, i)| (e.info.name, i))
             .collect();
+        // Même nom sur les deux bureaux : le doublon public a un nom à part.
         assert_eq!(
             found,
             vec![
                 ("b.txt".into(), 0),
                 ("Chrome.lnk".into(), 1),
-                ("Même.txt".into(), 0)
+                ("Même.txt".into(), 0),
+                ("public:Même.txt".into(), 1),
             ]
         );
         assert_eq!(
@@ -689,6 +704,12 @@ mod tests {
             crate::store::resolve_desktop_item(&dirs, "Même.txt"),
             Some(user.path().join("Même.txt"))
         );
+        assert_eq!(
+            crate::store::resolve_desktop_item(&dirs, "public:Même.txt"),
+            Some(public.path().join("Même.txt"))
+        );
+        assert_eq!(crate::store::desktop_file_name("public:Même.txt"), "Même.txt");
+        assert_eq!(crate::store::desktop_file_name("Même.txt"), "Même.txt");
         // Le bureau de l'utilisateur doit être lisible.
         assert!(scan_desktop(&[PathBuf::from("/dossier/absent")]).is_err());
     }

@@ -66,6 +66,29 @@ pub type RectCallback = Box<dyn Fn(Rect) + Send + Sync>;
 /// (coordonnées globales en points) et noms d'analyse des icônes glissées.
 pub type IconDropCallback = Box<dyn Fn(Point, Vec<std::path::PathBuf>) + Send + Sync>;
 
+/// Redimensionnement par pas (colonnes et lignes d'une boîte), en points : pendant
+/// qu'on tire un bord, chaque côté reste égal à `base + n × step` (n ≥ 1), et au moins
+/// à `min`. Un pas nul laisse ce côté libre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResizeStep {
+    pub base: [f32; 2],
+    pub step: [f32; 2],
+    pub min: [f32; 2],
+}
+
+/// Fin d'un glisser-déposer système commencé par [`DesktopPlatform::start_file_drag`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FileDragEnd {
+    /// Pas de glisser système ici : l'appelant fait le sien.
+    Unavailable,
+    /// Déposé ailleurs (dossier, appli, autre boîte) ou annulé.
+    Done,
+    /// Éléments du bureau lâchés sur le bureau, en ce point (coordonnées globales en
+    /// points) : le dépôt est annulé (l'Explorateur répondrait que l'élément existe
+    /// déjà), l'appelant les rend au bureau lui-même.
+    OnDesktop(Point),
+}
+
 /// Image RGBA (icône système, miniature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconImage {
@@ -132,10 +155,14 @@ pub trait DesktopPlatform: Send + Sync {
     }
 
     /// Commence un glisser-déposer système de ces fichiers depuis la fenêtre
-    /// `window_title` (vers l'Explorateur, le Finder, une autre appli). `Ok(false)` :
-    /// pas disponible.
-    fn start_file_drag(&self, _window_title: &str, _paths: &[std::path::PathBuf]) -> Result<bool> {
-        Ok(false)
+    /// `window_title` (vers l'Explorateur, le Finder, une autre appli). Rend la main
+    /// au lâcher.
+    fn start_file_drag(
+        &self,
+        _window_title: &str,
+        _paths: &[std::path::PathBuf],
+    ) -> Result<FileDragEnd> {
+        Ok(FileDragEnd::Unavailable)
     }
 
     /// Met des fichiers à la corbeille (jamais de suppression définitive).
@@ -164,10 +191,23 @@ pub trait DesktopPlatform: Send + Sync {
         false
     }
 
+    /// Prévient quand des icônes sont déplacées **sur** le bureau du système :
+    /// l'Explorateur peut alors remettre à l'écran les icônes que Tidy a rangées hors
+    /// de l'écran. À appeler sur le thread principal. `false` : pas disponible.
+    fn watch_desktop_icon_move(&self, _on_move: Callback) -> bool {
+        false
+    }
+
     /// Cesse de surveiller les clics sur le bureau (double-clic, rectangle) : à appeler
     /// avant une attente longue du thread principal (arrêt). Windows : le crochet souris
     /// global est retiré (un crochet qui ne répond plus ralentit toute la souris).
     fn stop_desktop_watch(&self) {}
+
+    /// Redimensionnement de la fenêtre `title` par pas (`None` : libre). `false` : pas
+    /// disponible, ou fenêtre pas encore créée (à redemander).
+    fn set_resize_step(&self, _title: &str, _step: Option<ResizeStep>) -> bool {
+        false
+    }
 
     /// Accès rapide : passe la fenêtre `title` au-dessus des applis (`true`) ou la
     /// remet au niveau du bureau (`false`).

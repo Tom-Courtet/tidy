@@ -233,9 +233,30 @@ pub fn desktop_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Préfixe du nom (dans les boîtes) d'un élément du bureau public qui porte le même
+/// nom qu'un élément du bureau de l'utilisateur : l'Explorateur montre les deux, il
+/// faut pouvoir les ranger séparément. `:` est interdit dans un nom de fichier sous
+/// Windows : aucun vrai fichier ne porte un tel nom.
+pub const PUBLIC_TWIN: &str = "public:";
+
+/// Nom dans les boîtes du doublon public de `name`.
+pub fn public_twin(name: &str) -> String {
+    format!("{PUBLIC_TWIN}{name}")
+}
+
+/// Nom de fichier d'un élément du bureau désigné par `name` (sans le préfixe d'un
+/// doublon public).
+pub fn desktop_file_name(name: &str) -> &str {
+    name.strip_prefix(PUBLIC_TWIN).unwrap_or(name)
+}
+
 /// Chemin d'un élément du bureau désigné par son nom : dans le premier dossier qui le
-/// contient, sinon dans le premier dossier.
+/// contient, sinon dans le premier dossier. Doublon public ([`PUBLIC_TWIN`]) : dans le
+/// bureau public, le deuxième dossier.
 pub fn resolve_desktop_item(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    if let Some(file) = name.strip_prefix(PUBLIC_TWIN) {
+        return dirs.get(1).map(|d| d.join(file));
+    }
     dirs.iter()
         .map(|d| d.join(name))
         .find(|p| p.symlink_metadata().is_ok())

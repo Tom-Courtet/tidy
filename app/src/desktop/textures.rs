@@ -5,7 +5,8 @@
 //! texture au passage suivant. Le cache est borné : les icônes les moins récemment
 //! affichées sont libérées, et toutes celles qu'on n'a pas vues depuis un moment aussi
 //! (boîte enroulée, élément parti). Sans icône système, l'appelant dessine un repli
-//! (icône Lucide de la catégorie).
+//! (icône Lucide de la catégorie) ; le système est redemandé un peu plus tard, au plus
+//! [`MAX_TRIES`] fois en tout (fichier pas encore téléchargé, Explorateur occupé…).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,20 +20,36 @@ use tidy_platform::IconImage;
 const CAPACITY: usize = 160;
 /// Une icône qu'on n'a pas affichée depuis ce délai est libérée.
 const IDLE: Duration = Duration::from_secs(90);
+/// Délai avant de redemander une icône que le système n'a pas donnée.
+const RETRY: Duration = Duration::from_secs(20);
+/// Demandes au système pour une même icône, au plus.
+const MAX_TRIES: u8 = 3;
 
 type Key = (PathBuf, u32);
 
 enum Slot {
     /// Demandée au fil des icônes.
     Pending,
-    /// Le système n'en a pas : repli.
-    Missing,
+    /// Le système n'en a pas donné : repli (depuis cet instant).
+    Missing(Instant),
     Ready(TextureHandle),
 }
 
 struct Entry {
     slot: Slot,
     used: Instant,
+    /// Demandes restées sans icône.
+    failures: u8,
+}
+
+impl Entry {
+    /// À redemander au système ?
+    fn retry_due(&self, now: Instant) -> bool {
+        let Slot::Missing(since) = self.slot else {
+            return false;
+        };
+        self.failures < MAX_TRIES && now.duration_since(since) >= RETRY
+    }
 }
 
 struct Job {
@@ -94,10 +111,20 @@ impl IconCache {
         let now = Instant::now();
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.used = now;
-            return match &entry.slot {
-                Slot::Ready(t) => Some(t.id()),
-                Slot::Pending | Slot::Missing => None,
-            };
+            if let Slot::Ready(t) = &entry.slot {
+                return Some(t.id());
+            }
+            if entry.retry_due(now) {
+                let job = Job {
+                    path: key.0,
+                    px,
+                    thumbnail,
+                };
+                if self.jobs.send(job).is_ok() {
+                    entry.slot = Slot::Pending;
+                }
+            }
+            return None;
         }
         let sent = self.jobs.send(Job {
             path: key.0.clone(),
@@ -107,9 +134,14 @@ impl IconCache {
         let slot = if sent.is_ok() {
             Slot::Pending
         } else {
-            Slot::Missing
+            Slot::Missing(now)
         };
-        self.entries.insert(key, Entry { slot, used: now });
+        let entry = Entry {
+            slot,
+            used: now,
+            failures: 0,
+        };
+        self.entries.insert(key, entry);
         None
     }
 
@@ -126,7 +158,10 @@ impl IconCache {
                     let name = format!("icône {}", done.key.0.display());
                     Slot::Ready(ctx.load_texture(name, image, TextureOptions::LINEAR))
                 }
-                None => Slot::Missing,
+                None => {
+                    entry.failures = entry.failures.saturating_add(1);
+                    Slot::Missing(Instant::now())
+                }
             };
         }
         any
@@ -185,6 +220,20 @@ fn to_color_image(icon: IconImage) -> Option<ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_icons_are_asked_again_a_few_times() {
+        let t0 = Instant::now();
+        let entry = |slot, failures| Entry {
+            slot,
+            used: t0,
+            failures,
+        };
+        assert!(!entry(Slot::Missing(t0), 1).retry_due(t0));
+        assert!(entry(Slot::Missing(t0), 1).retry_due(t0 + RETRY));
+        assert!(!entry(Slot::Missing(t0), MAX_TRIES).retry_due(t0 + RETRY));
+        assert!(!entry(Slot::Pending, 0).retry_due(t0 + RETRY));
+    }
 
     #[test]
     fn evicts_idle_then_oldest() {

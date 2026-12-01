@@ -21,6 +21,7 @@ use tidy_core::model::{
 };
 use tidy_core::rules::ItemInfo;
 use tidy_core::sort::{DateGroup, date_group_in, sort_items};
+use tidy_core::store::desktop_file_name;
 use tidy_ui::{icons, t, theme};
 
 use super::action::Action;
@@ -119,7 +120,8 @@ impl ItemDir {
             return PathBuf::from(name);
         }
         match &self.public {
-            Some((dir, names)) if names.contains(name) => dir.join(name),
+            // Doublon du bureau public : son nom de fichier, sans le préfixe.
+            Some((dir, names)) if names.contains(name) => dir.join(desktop_file_name(name)),
             _ => self.main.join(name),
         }
     }
@@ -149,7 +151,8 @@ pub fn system_item_info(item: tidy_core::system_items::SystemItem) -> ItemInfo {
 pub fn display_name(name: &str) -> &str {
     match tidy_core::system_items::find(name) {
         Some(item) => tidy_ui::i18n::tr(item.label_key),
-        None => name,
+        // Doublon du bureau public : affiché sous son nom, comme sur le bureau.
+        None => desktop_file_name(name),
     }
 }
 
@@ -358,20 +361,26 @@ pub struct GridMetrics {
 /// Hauteur d'une ligne de libellé.
 const LABEL_LINE: f32 = 15.0;
 
+/// Case de la grille pour une taille d'icône : largeur minimale et hauteur.
+pub fn grid_cell(icon: f32) -> Vec2 {
+    vec2((icon + 30.0).max(76.0), icon + 14.0 + 2.0 * LABEL_LINE)
+}
+
 /// Grille pour une largeur et une taille d'icône : autant de colonnes que possible,
 /// cellules élargies pour remplir la largeur.
 pub fn grid_metrics(width: f32, icon: f32) -> GridMetrics {
-    let min_w = (icon + 30.0).max(76.0);
+    let cell = grid_cell(icon);
+    let min_w = cell.x;
     let columns = ((width / min_w).floor() as usize).max(1);
     let cell_w = (width / columns as f32).max(min_w.min(width));
     GridMetrics {
-        cell: vec2(cell_w, icon + 14.0 + 2.0 * LABEL_LINE),
+        cell: vec2(cell_w, cell.y),
         columns,
     }
 }
 
 /// Hauteur d'une ligne de la liste.
-const ROW_H: f32 = 28.0;
+pub const ROW_H: f32 = 28.0;
 /// Hauteur d'un titre de section.
 const SECTION_H: f32 = 24.0;
 
@@ -415,6 +424,9 @@ pub struct ItemsView<'a> {
     /// les éléments qui correspondent sont affichés ; en grille libre, ils gardent
     /// leur case.
     pub filter: Option<&'a str>,
+    /// La souris redimensionne la boîte par un bord : les éléments ne prennent ni
+    /// clic ni glisser.
+    pub inert: bool,
 }
 
 /// Résultat du dessin.
@@ -665,7 +677,12 @@ fn item(
 ) {
     let name = &info.name;
     let id = ui.scope_id().with(("élément", name));
-    let resp = ui.interact(cell.shrink(2.0), id, Sense::click_and_drag());
+    let sense = if v.inert {
+        Sense::hover()
+    } else {
+        Sense::click_and_drag()
+    };
+    let resp = ui.interact(cell.shrink(2.0), id, sense);
     if resp.contains_pointer() {
         result.hovered = Some(name.clone());
     }

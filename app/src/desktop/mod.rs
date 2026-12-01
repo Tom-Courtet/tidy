@@ -53,10 +53,10 @@ use tidy_core::scan::scan_desktop_located;
 use tidy_core::screen::Screen;
 use tidy_core::settings::ResolutionPolicy;
 use tidy_core::snap::{Edges, SnapContext, snap, snap_resize};
-use tidy_core::store::{desktop_dir, public_desktop_dir};
+use tidy_core::store::{desktop_dir, desktop_file_name, public_desktop_dir, public_twin};
 use tidy_core::{DesktopState, Settings, Store};
-use tidy_platform::SurfaceLevel;
 use tidy_platform::finder::{self, SystemFinder};
+use tidy_platform::{FileDragEnd, ResizeStep, SurfaceLevel};
 use tidy_ui::t;
 
 use crate::ipc::{self, Request, Response};
@@ -300,6 +300,11 @@ impl Channels {
 /// et rien d'autre ne le signalerait avant le prochain rangement.
 const ICON_CHECK: Duration = Duration::from_secs(5);
 
+/// Après un déplacement d'icône sur le bureau, vérifications au bout de ces délais
+/// successifs : l'Explorateur peut alors remettre à l'écran les icônes rangées, juste
+/// après le lâcher ou un peu plus tard.
+const ICON_MOVE_CHECKS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1200)];
+
 /// Masque les icônes rangées (Windows) sur un fil à part, une demande à la fois : les
 /// demandes rapprochées n'en font qu'une. Sans demande, vérifie toutes les
 /// [`ICON_CHECK`].
@@ -337,6 +342,22 @@ impl IconSync {
     fn request(&self) {
         let _ = self.tx.send(());
     }
+
+    /// Vérifie peu après chaque déplacement d'icône sur le bureau du système.
+    fn watch_moves(&self) {
+        let tx = self.tx.clone();
+        let on_move: tidy_platform::Callback = Box::new(move || {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for delay in ICON_MOVE_CHECKS {
+                    std::thread::sleep(delay);
+                    let _ = tx.send(());
+                }
+            });
+        });
+        let watching = tidy_platform::current().watch_desktop_icon_move(on_move);
+        log::info!("icônes déplacées sur le bureau : {watching}");
+    }
 }
 
 /// État d'une fenêtre de boîte.
@@ -372,6 +393,8 @@ struct BoxWindow {
     grid: Option<GridGeom>,
     /// Fond « verre dépoli » demandé au système (lot M).
     glass: extras::GlassState,
+    /// Pas de redimensionnement transmis au système (`None` : pas encore).
+    applied_step: Option<Option<ResizeStep>>,
 }
 
 impl BoxWindow {
@@ -466,6 +489,7 @@ impl Desktop {
                 .and_then(|d| DirWatcher::new(d, &ctx))
         };
         let icon_sync = IconSync::new(store.clone());
+        icon_sync.watch_moves();
         let widget_host = widgets::WidgetHost::new(&store);
         let vault_box = vault::VaultBox::new(&store, &ctx);
         let mut desktop = Self {
@@ -598,6 +622,7 @@ impl Desktop {
                     sections_key: (u64::MAX, u64::MAX),
                     grid: None,
                     glass: extras::GlassState::default(),
+                    applied_step: None,
                 }
             });
             if let BoxKind::Portal { path } = &b.kind {
@@ -1232,7 +1257,7 @@ impl Desktop {
                 if let Some(win) = self.windows.get_mut(&b) {
                     win.ui.items.renaming = Some(RenameEdit {
                         old: name.clone(),
-                        text: name,
+                        text: desktop_file_name(&name).to_owned(),
                         focus: true,
                     });
                     self.ctx
@@ -1311,12 +1336,15 @@ impl Desktop {
                 // pas à la boîte visée ce qu'on lui dépose ; glisser interne de Tidy.
                 let system = names.iter().any(|n| tidy_core::system_items::is_system(n));
                 let dragged = if system {
-                    Ok(false)
+                    Ok(FileDragEnd::Unavailable)
                 } else {
                     platform.start_file_drag(&title, &paths)
                 };
                 match dragged {
-                    Ok(true) => {}
+                    Ok(FileDragEnd::Done) => {}
+                    // Lâchés sur le bureau : l'Explorateur ne les reprend pas (ils y sont
+                    // déjà), Tidy les rend lui-même.
+                    Ok(FileDragEnd::OnDesktop(at)) => self.return_to_desktop(b, &names, at),
                     _ => {
                         self.drag = Some(InternalDrag {
                             from: b,
@@ -1568,7 +1596,12 @@ impl Desktop {
 
     fn rename(&mut self, b: BoxId, old: &str, new: &str) {
         let Some(dir) = self.dir_of(b) else { return };
-        let target = match ops::validate_new_name(dir.parent_of(old), old, new) {
+        // Doublon du bureau public : son vrai nom de fichier, sans le préfixe.
+        let file = desktop_file_name(old);
+        if new.trim() == file {
+            return;
+        }
+        let target = match ops::validate_new_name(dir.parent_of(old), file, new) {
             Ok(t) => t,
             Err(e) => {
                 let text = match e {
@@ -1701,12 +1734,28 @@ impl Desktop {
                 self.place_at_mouse(to, &drag.names);
                 self.save(true);
             }
+            // Hors de toute boîte : rendus au bureau, là où on les a lâchés.
             None => {
-                if !drag.portal {
-                    self.notice(from, t!("box.drag_out_unavailable"));
-                }
+                let at = tidy_platform::current().mouse_location();
+                self.return_to_desktop(from, &drag.names, at);
             }
         }
+        self.generation += 1;
+    }
+
+    /// Éléments d'une boîte lâchés sur le bureau : retirés de la boîte, leurs icônes y
+    /// reviennent, à l'endroit du lâcher. Rien pour un portail ou la boîte privée, dont
+    /// les éléments ne sont pas ceux du bureau.
+    fn return_to_desktop(&mut self, b: BoxId, names: &[String], at: Point) {
+        if self.is_portal(b) || self.vault_dir(b).is_some() {
+            return;
+        }
+        log::info!("{} élément(s) rendu(s) au bureau", names.len());
+        // Avant l'enregistrement : la synchronisation qu'il lance rend les icônes à
+        // ces places.
+        crate::icons::return_at(&self.store, names, at);
+        ops::remove_from_box(&mut self.state, names);
+        self.save(true);
         self.generation += 1;
     }
 
@@ -1739,9 +1788,14 @@ fn split_desktop_items(paths: &[PathBuf], desktop: &[PathBuf]) -> (Vec<String>, 
     let mut outside = 0;
     for path in paths {
         let parent = path.parent().map(resolve);
-        match (parent, path.file_name()) {
-            (Some(p), Some(name)) if desktop.contains(&p) => {
+        let at = parent.and_then(|p| desktop.iter().position(|d| *d == p));
+        match (at, path.file_name()) {
+            (Some(i), Some(name)) => {
                 let name = name.to_string_lossy().into_owned();
+                // Bureau public, même nom sur le bureau de l'utilisateur : le nom à part
+                // du doublon, comme à la lecture du bureau.
+                let twin = i == 1 && desktop[0].join(&name).symlink_metadata().is_ok();
+                let name = if twin { public_twin(&name) } else { name };
                 if !names.contains(&name) {
                     names.push(name);
                 }
@@ -1939,6 +1993,13 @@ impl eframe::App for Desktop {
             let icons = &mut self.icons;
             let box_ui = &mut win.ui;
             let private = matches!(b.kind, BoxKind::Private);
+            // Colonnes et lignes entières (la boîte privée dessine son propre contenu).
+            let portal = view.portal.is_some();
+            let step = if private {
+                None
+            } else {
+                Some(boxwin::resize_step(b, &look, portal))
+            };
             let (vault_box, vault_settings) = (&mut self.vault, &self.settings.vault);
             let (res, outer) = ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
                 let res = if private {
@@ -1978,6 +2039,13 @@ impl eframe::App for Desktop {
             extras::sync_glass(win, &look, visible);
             if win.glass.active != glass_before {
                 ctx.request_repaint();
+            }
+            // Seulement une fois la fenêtre créée et posée (sinon, inutile de la chercher).
+            if win.placed
+                && win.applied_step != Some(step)
+                && tidy_platform::current().set_resize_step(&win.title, step)
+            {
+                win.applied_step = Some(step);
             }
             self.track_window(id, outer, res.shift);
             if self
@@ -2098,10 +2166,14 @@ mod tests {
         assert_eq!(names, ["a.pdf", "b.png"]);
         assert_eq!(outside, 1);
         // Bureau public : ses éléments sont aussi du bureau.
-        let (names, outside) =
-            split_desktop_items(&[other.join("c.txt")], &[desktop.clone(), other.clone()]);
+        let both = [desktop.clone(), other.clone()];
+        let (names, outside) = split_desktop_items(&[other.join("c.txt")], &both);
         assert_eq!(names, ["c.txt"]);
         assert_eq!(outside, 0);
+        // Même nom sur les deux bureaux : le doublon public a son nom à part.
+        std::fs::write(other.join("a.pdf"), b"x").unwrap();
+        let (names, _) = split_desktop_items(&[other.join("a.pdf")], &both);
+        assert_eq!(names, ["public:a.pdf"]);
         let (names, outside) = split_desktop_items(&[desktop.join("a.pdf")], &[]);
         assert!(names.is_empty());
         assert_eq!(outside, 1);
@@ -2129,6 +2201,7 @@ mod tests {
             sections_key: (0, 0),
             grid: None,
             glass: extras::GlassState::default(),
+            applied_step: None,
         };
         assert_eq!(
             win.shown(&[]),

@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use tidy_core::geometry::Point;
 use tidy_core::icon_stash::{DesktopIcons, IconPos};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{
@@ -181,6 +182,10 @@ impl DesktopIcons for ExplorerIcons {
 
     fn set_snap_to_grid(&self, on: bool) -> Result<()> {
         set_flag(FWF_SNAPTOGRID.0 as u32, on)
+    }
+
+    fn spot_at(&self, at: Point, index: usize) -> Option<IconPos> {
+        super::desktop::icon_spot(at, index)
     }
 }
 

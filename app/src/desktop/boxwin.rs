@@ -13,7 +13,8 @@ use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Modifiers, Rect, Sense, Stroke,
     StrokeKind, TextEdit, Ui, ViewportCommand, pos2, vec2,
 };
-use tidy_core::model::{Appearance, DeskBox, Rgba, TitleVisibility};
+use tidy_core::model::{Appearance, DeskBox, Rgba, TitleVisibility, ViewMode};
+use tidy_platform::ResizeStep;
 use tidy_ui::{icons, t, theme, widgets};
 
 use super::action::Action;
@@ -27,6 +28,11 @@ pub const TITLE_HEIGHT: f32 = 32.0;
 const BAR_HEIGHT: f32 = 28.0;
 /// Largeur de la zone de redimensionnement le long des bords.
 const EDGE: f32 = 6.0;
+/// Marges du contenu (éléments) dans la boîte, de chaque côté.
+const CONTENT_MARGIN: egui::Vec2 = vec2(6.0, 4.0);
+/// Jeu laissé à la largeur d'une boîte redimensionnée par colonnes : les arrondis de
+/// l'échelle de l'écran ne doivent pas faire perdre une colonne.
+const COLUMN_SLACK: f32 = 2.0;
 /// Taille minimale d'une boîte déroulée.
 pub const MIN_SIZE: [f32; 2] = [160.0, 90.0];
 /// Durée d'un message dans une boîte.
@@ -174,6 +180,7 @@ pub fn draw(
     let id = b.id;
     let look = v.look;
     let rect = ui.max_rect();
+    let on_edge = on_resize_edge(&ctx, rect, v.rolled || b.frozen);
     let mut result = BoxOutput {
         hovered: ctx.input(|i| i.pointer.hover_pos().is_some()),
         pressed: ctx.input(|i| i.pointer.any_pressed()),
@@ -278,7 +285,7 @@ pub fn draw(
         out.push(Action::BoxMenu { b: id });
     }
     // Sans barre de titre : on déplace la boîte par son fond (pas si elle est gelée).
-    if background.drag_started() && !b.frozen {
+    if background.drag_started() && !b.frozen && !on_edge {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     result.body = Some(body);
@@ -293,7 +300,7 @@ pub fn draw(
         });
     let mut hovered_item = None;
     if let Some(dir) = v.dir.filter(|_| !v.custom_body) {
-        let content = body.shrink2(vec2(6.0, 4.0));
+        let content = body.shrink2(CONTENT_MARGIN);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
         child.set_clip_rect(content.intersect(ui.clip_rect()));
         let view = ItemsView {
@@ -307,6 +314,7 @@ pub fn draw(
             portal: v.portal.is_some(),
             free: items::free_grid(b),
             filter: query.as_deref(),
+            inert: on_edge,
         };
         let r = items::show(&mut child, &view, &mut st.items, icons, out);
         result.dragging = r.dragging;
@@ -860,6 +868,43 @@ fn notice(painter: &egui::Painter, body: Rect, text: &str) {
     painter.galley(rect.min + vec2(10.0, 6.0), galley, theme::TEXT);
 }
 
+/// Pas de redimensionnement d'une boîte : colonnes et lignes entières de la grille,
+/// lignes entières de la liste (largeur libre). Marges : barres du haut et du contenu.
+pub fn resize_step(b: &DeskBox, look: &Appearance, portal: bool) -> ResizeStep {
+    let mut top = title_height(look, false) + 2.0 * CONTENT_MARGIN.y;
+    if b.tabs.len() > 1 {
+        top += BAR_HEIGHT;
+    }
+    if portal {
+        top += BAR_HEIGHT;
+    }
+    let (left, step) = match b.view {
+        ViewMode::Grid => {
+            let margin = 2.0 * CONTENT_MARGIN.x + COLUMN_SLACK;
+            (margin, items::grid_cell(look.icon_size))
+        }
+        ViewMode::List => (0.0, vec2(0.0, items::ROW_H)),
+    };
+    ResizeStep {
+        base: [left, top],
+        step: [step.x, step.y],
+        min: MIN_SIZE,
+    }
+}
+
+/// La souris est-elle sur un bord qui redimensionne la fenêtre, ou l'appui en cours
+/// y a-t-il commencé ? Les éléments proches ne doivent alors pas prendre l'appui : ils
+/// commenceraient un glisser pendant que le système redimensionne la fenêtre, et le
+/// clic resterait bloqué jusqu'à Échap.
+fn on_resize_edge(ctx: &egui::Context, rect: Rect, fixed: bool) -> bool {
+    if fixed {
+        return false;
+    }
+    let at_edge = |p: Option<egui::Pos2>| p.is_some_and(|p| edge_at(rect, p).is_some());
+    let (hover, origin) = ctx.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
+    at_edge(hover) || at_edge(origin)
+}
+
 /// Bords : redimensionner la fenêtre (pas quand elle est enroulée).
 fn resize_edges(ctx: &egui::Context, rect: Rect, result: &BoxOutput, rolled: bool) {
     if rolled || result.dragging {
@@ -1000,6 +1045,43 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         st.items.selected.into_iter().collect()
+    }
+
+    #[test]
+    fn resize_steps_give_whole_grid_columns() {
+        let look = Appearance::default();
+        let grid = resize_step(&DeskBox::new("A"), &look, false);
+        for n in 1..6 {
+            let width = grid.base[0] + n as f32 * grid.step[0];
+            let content = width - 2.0 * CONTENT_MARGIN.x;
+            assert_eq!(items::grid_metrics(content, look.icon_size).columns, n);
+        }
+        // Liste : largeur libre, lignes entières.
+        let mut b = DeskBox::new("B");
+        b.view = ViewMode::List;
+        assert_eq!(resize_step(&b, &look, false).step, [0.0, items::ROW_H]);
+    }
+
+    #[test]
+    fn items_stay_out_of_the_resize_edges() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        let on_edge = |p: Pos2, fixed: bool| {
+            let input = RawInput {
+                screen_rect: Some(rect),
+                events: vec![Event::PointerMoved(p)],
+                ..Default::default()
+            };
+            let mut edge = false;
+            let output = ctx.run_ui(input, |ui| edge = on_resize_edge(ui.ctx(), rect, fixed));
+            output.drop_without_applying_deltas();
+            edge
+        };
+        assert!(on_edge(pos2(150.0, 197.0), false));
+        assert!(on_edge(pos2(2.0, 100.0), false));
+        assert!(!on_edge(pos2(150.0, 100.0), false));
+        // Boîte gelée ou enroulée : pas de redimensionnement, les éléments répondent.
+        assert!(!on_edge(pos2(150.0, 197.0), true));
     }
 
     #[test]

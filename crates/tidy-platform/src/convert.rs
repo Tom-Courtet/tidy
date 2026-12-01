@@ -6,6 +6,8 @@
 
 use tidy_core::geometry::{Point, Rect};
 
+use crate::ResizeStep;
+
 /// Côté maximal d'une icône demandée, en pixels (au-delà, on réduit).
 pub const MAX_ICON_PX: u32 = 1024;
 
@@ -69,6 +71,85 @@ pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Masque d'une icône appliqué à ses pixels RGBA, si elle n'a pas de transparence
+/// propre (tous les pixels opaques) : blanc dans le masque = transparent.
+pub fn apply_icon_mask(rgba: &mut [u8], mask: &[u8]) {
+    let pixels = rgba.as_chunks_mut::<4>().0;
+    if pixels.iter().any(|px| px[3] < 255) {
+        return;
+    }
+    for (px, m) in pixels.iter_mut().zip(mask.as_chunks::<4>().0) {
+        if m[0] > 127 {
+            *px = [0, 0, 0, 0];
+        }
+    }
+}
+
+/// Variables `%NOM%` remplacées par leur valeur (`lookup`) ; une variable inconnue
+/// reste telle quelle.
+pub fn expand_env(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..end];
+        match lookup(name).filter(|_| !name.is_empty()) {
+            Some(value) => out.push_str(&value),
+            None => {
+                out.push('%');
+                out.push_str(name);
+                out.push('%');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Longueur en pixels sur l'axe `axis` (0 : largeur, 1 : hauteur) ramenée au pas,
+/// mesures en points multipliées par `scale`. Arrondie au-dessus : la boîte qui la
+/// reçoit trouve bien `n` cases entières. Pas nul : inchangée.
+pub fn snap_length(len: i32, step: &ResizeStep, axis: usize, scale: f32) -> i32 {
+    if step.step[axis] <= 0.0 {
+        return len;
+    }
+    let base = step.base[axis] * scale;
+    let min = step.min[axis] * scale;
+    let step = step.step[axis] * scale;
+    let fewest = ((min - base) / step).ceil().max(1.0);
+    let n = ((len as f32 - base) / step).round().max(fewest);
+    (base + n * step).ceil() as i32
+}
+
+/// Rectangle (gauche, haut, droite, bas, en pixels) proposé par Windows pendant qu'on
+/// tire le bord `edge` (`WMSZ_*`), ramené au pas `step` : le côté tiré bouge, le côté
+/// opposé reste en place.
+pub fn snap_sizing(rect: [i32; 4], edge: u32, step: &ResizeStep, scale: f32) -> [i32; 4] {
+    let [mut left, mut top, mut right, mut bottom] = rect;
+    // WMSZ_LEFT, WMSZ_TOPLEFT, WMSZ_BOTTOMLEFT ; WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT.
+    let moves_left = matches!(edge, 1 | 4 | 7);
+    let moves_top = matches!(edge, 3 | 4 | 5);
+    let w = snap_length(right - left, step, 0, scale);
+    let h = snap_length(bottom - top, step, 1, scale);
+    if moves_left {
+        left = right - w;
+    } else {
+        right = left + w;
+    }
+    if moves_top {
+        top = bottom - h;
+    } else {
+        bottom = top + h;
+    }
+    [left, top, right, bottom]
 }
 
 /// Rectangle (en points) tracé de `start` à `end`, s'il est assez grand pour dessiner
@@ -167,6 +248,64 @@ mod tests {
         let mut rgba = [64, 32, 0, 128, 7, 7, 7, 0, 255, 255, 255, 255];
         unpremultiply_rgba(&mut rgba);
         assert_eq!(rgba, [128, 64, 0, 128, 0, 0, 0, 0, 255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn icon_mask_only_for_icons_without_alpha() {
+        let white: [u8; 4] = [255, 255, 255, 255];
+        let black: [u8; 4] = [0, 0, 0, 255];
+        let mut opaque: Vec<u8> = [[10, 20, 30, 255], [40, 50, 60, 255]].concat();
+        apply_icon_mask(&mut opaque, &[white, black].concat());
+        assert_eq!(opaque, [[0, 0, 0, 0], [40, 50, 60, 255]].concat());
+        // Transparence propre : le masque est ignoré.
+        let mut alpha: Vec<u8> = [[10, 20, 30, 128], [40, 50, 60, 255]].concat();
+        apply_icon_mask(&mut alpha, &[white, white].concat());
+        assert_eq!(alpha, [[10, 20, 30, 128], [40, 50, 60, 255]].concat());
+    }
+
+    #[test]
+    fn environment_variables_are_expanded() {
+        let lookup = |name: &str| match name {
+            "ProgramFiles" => Some(r"C:\Program Files".to_owned()),
+            _ => None,
+        };
+        let x = |text: &str| expand_env(text, lookup);
+        assert_eq!(
+            x(r"%ProgramFiles%\Creo\creo.ico"),
+            r"C:\Program Files\Creo\creo.ico"
+        );
+        assert_eq!(x(r"%Inconnue%\a.ico"), r"%Inconnue%\a.ico");
+        assert_eq!(x("100% sûr"), "100% sûr");
+        assert_eq!(x(r"C:\a.ico"), r"C:\a.ico");
+    }
+
+    #[test]
+    fn resizing_goes_by_whole_cells() {
+        // Marges de 12 × 40, cases de 80 × 100, au moins 160 × 90.
+        let step = ResizeStep {
+            base: [12.0, 40.0],
+            step: [80.0, 100.0],
+            min: [160.0, 90.0],
+        };
+        // Bord droit tiré : 3 colonnes, le bas suit la ligne la plus proche.
+        assert_eq!(
+            snap_sizing([100, 100, 350, 330], 2, &step, 1.0),
+            [100, 100, 352, 340]
+        );
+        // Coin haut gauche à 150 % : la droite et le bas ne bougent pas.
+        assert_eq!(
+            snap_sizing([0, 0, 400, 400], 4, &step, 1.5),
+            [22, 40, 400, 400]
+        );
+        // Jamais moins que le minimum (ici 2 colonnes, 1 ligne).
+        assert_eq!(snap_length(20, &step, 0, 1.0), 172);
+        assert_eq!(snap_length(20, &step, 1, 1.0), 140);
+        // Pas nul : côté libre.
+        let free_width = ResizeStep {
+            step: [0.0, 100.0],
+            ..step
+        };
+        assert_eq!(snap_length(333, &free_width, 0, 1.0), 333);
     }
 
     #[test]

@@ -6,41 +6,53 @@
 //! même glisser-déposer. Rien n'est supprimé ici : l'entrée « Supprimer » du menu natif
 //! est celle de l'Explorateur (corbeille, sauf Maj+Suppr choisi par l'utilisateur).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, SIZE, WPARAM};
-use windows::Win32::System::Com::{IBindCtx, IDataObject};
-use windows::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, OleInitialize, OleUninitialize,
+use windows::Win32::Foundation::{
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, POINT, S_OK,
+    SIZE, WPARAM,
 };
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IBindCtx, IDataObject, IPersistFile, STGM_READ,
+};
+use windows::Win32::System::Ole::{
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl,
+    OleInitialize, OleUninitialize,
+};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, BHID_SFUIObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
-    CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-    GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellItemArray, IShellItemImageFactory,
-    SHCreateDataObject, SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists,
-    SHDoDragDrop, SHParseDisplayName, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, GCS_VERBW,
+    IContextMenu, IContextMenu2, IContextMenu3, IShellItemArray, IShellItemImageFactory,
+    IShellLinkW, SHCreateDataObject, SHCreateItemFromIDList, SHCreateItemFromParsingName,
+    SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName, SIIGBF, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
-use windows::core::{Interface, PCSTR, PCWSTR, PSTR};
+use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, PSTR};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, ReleaseDC, ScreenToClient,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SHDefExtractIconW, SetWindowSubclass,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW, SW_SHOWNORMAL, SetForegroundWindow,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_LBUTTONUP,
-    WM_MEASUREITEM, WM_MENUCHAR, WM_NULL,
+    CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetIconInfo, HICON, ICONINFO,
+    PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR,
+    WM_NULL,
 };
 
 use super::icons::{Pidl, com_init};
-use super::{wide, window};
-use crate::IconImage;
-use crate::convert::{bgra_to_rgba, icon_side, shell_path};
+use super::{desktop, from_wide, screens, wide, window};
+use crate::convert::{apply_icon_mask, bgra_to_rgba, expand_env, icon_side, shell_path};
+use crate::{FileDragEnd, IconImage};
 
 /// `CMIC_MASK_UNICODE` (shobjidl.h) : les champs `…W` de la commande sont remplis.
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
@@ -184,23 +196,132 @@ fn read_bitmap(bitmap: &Bitmap) -> Result<IconImage> {
 pub fn file_icon(path: &Path, size_px: u32, thumbnail: bool) -> Result<IconImage> {
     com_init();
     let side = icon_side(size_px) as i32;
+    // Raccourci : lu directement (voir `link_icon`), sinon comme les autres fichiers.
+    if is_link(path) {
+        match link_icon(path, side) {
+            Ok(icon) => return Ok(icon),
+            Err(e) => log::debug!("icône du raccourci {} : {e:#}", path.display()),
+        }
+    }
     let name = wide(&shell_path(&path.to_string_lossy()));
+    // SAFETY: nom terminé par un zéro, vivant pendant l'appel.
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>)? };
+    let size = SIZE { cx: side, cy: side };
+    let image = |flags: SIIGBF| -> Result<IconImage> {
+        // SAFETY: méthode de l'objet créé ci-dessus ; le bitmap rendu est confié à
+        // `Bitmap`, qui le détruit.
+        let hbitmap = unsafe { factory.GetImage(size, flags)? };
+        read_bitmap(&Bitmap(hbitmap.0))
+    };
     // Miniature : celle du fichier si le système en a une, sinon l'icône, réduite pour
-    // tenir dans le carré (les côtés peuvent différer).
-    let flags = if thumbnail {
-        SIIGBF_RESIZETOFIT
-    } else {
-        SIIGBF_ICONONLY
+    // tenir dans le carré (les côtés peuvent différer). Refusée (raccourci, fichier
+    // OneDrive pas encore téléchargé…) : l'icône seule.
+    if thumbnail {
+        match image(SIIGBF_RESIZETOFIT) {
+            Ok(icon) => return Ok(icon),
+            Err(e) => log::debug!("miniature de {} : {e:#}", path.display()),
+        }
+    }
+    image(SIIGBF_ICONONLY)
+}
+
+fn is_link(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// Icône d'un raccourci `.lnk`, lue dans le raccourci : l'icône qu'il désigne, sinon
+/// celle de sa cible. Le Shell rend parfois l'icône générique d'un fichier inconnu
+/// pour un raccourci dont il ne lit pas le contenu (fichier OneDrive libéré de
+/// l'appareil, par exemple) ; ouvrir le raccourci retrouve la bonne.
+fn link_icon(path: &Path, side: i32) -> Result<IconImage> {
+    let name = wide(&shell_path(&path.to_string_lossy()));
+    let mut location = [0u16; 1024];
+    let mut index = 0i32;
+    // SAFETY: appels COM documentés (lecture d'un raccourci) ; le nom est terminé par
+    // un zéro et vit pendant l'appel, le tampon et l'index sont locaux.
+    let link = unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file: IPersistFile = link.cast()?;
+        file.Load(PCWSTR(name.as_ptr()), STGM_READ)?;
+        link.GetIconLocation(&mut location, &mut index)?;
+        link
     };
-    // SAFETY: nom terminé par un zéro, vivant pendant l'appel ; le bitmap rendu est
-    // confié à `Bitmap` qui le détruit.
-    let bitmap = unsafe {
-        let factory: IShellItemImageFactory =
-            SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None::<&IBindCtx>)?;
-        let hbitmap = factory.GetImage(SIZE { cx: side, cy: side }, flags)?;
-        Bitmap(hbitmap.0)
+    let location = from_wide(&location);
+    if !location.is_empty() {
+        let file = expand_env(&location, |var| std::env::var(var).ok());
+        match extract_icon(&file, index, side) {
+            Ok(icon) => return Ok(icon),
+            Err(e) => log::debug!("icône désignée par {} : {e:#}", path.display()),
+        }
+    }
+    // SAFETY: élément rendu par le raccourci, confié à `Pidl` qui le libère.
+    let target = Pidl(unsafe { link.GetIDList()? });
+    if target.0.is_null() {
+        bail!("raccourci sans cible");
+    }
+    // SAFETY: élément absolu valide, gardé en vie par `target` pendant l'appel.
+    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromIDList(target.0)? };
+    let size = SIZE { cx: side, cy: side };
+    // SAFETY: méthode de l'objet créé ci-dessus ; le bitmap rendu est confié à
+    // `Bitmap`, qui le détruit.
+    let hbitmap = unsafe { factory.GetImage(size, SIIGBF_ICONONLY)? };
+    read_bitmap(&Bitmap(hbitmap.0))
+}
+
+/// Icône rendue par le système, détruite à la fin.
+struct Icon(HICON);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        // SAFETY: icône créée pour nous par SHDefExtractIconW, détruite une fois.
+        unsafe { DestroyIcon(self.0) };
+    }
+}
+
+/// Icône n° `index` du fichier `file` (exécutable, DLL, `.ico`), à `side` pixels.
+fn extract_icon(file: &str, index: i32, side: i32) -> Result<IconImage> {
+    let name = wide(file);
+    let mut hicon: HICON = std::ptr::null_mut();
+    // SAFETY: nom terminé par un zéro ; une seule icône demandée (la petite est nulle),
+    // confiée aussitôt à `Icon`.
+    let result = unsafe {
+        SHDefExtractIconW(
+            name.as_ptr(),
+            index,
+            0,
+            &mut hicon,
+            std::ptr::null_mut(),
+            side as u32,
+        )
     };
-    read_bitmap(&bitmap)
+    if result != 0 || hicon.is_null() {
+        bail!("icône {index} de {file} introuvable (0x{result:08X})");
+    }
+    icon_pixels(&Icon(hicon))
+}
+
+/// Pixels d'une icône, en RGBA non prémultiplié. Une icône sans canal alpha prend la
+/// transparence de son masque.
+fn icon_pixels(icon: &Icon) -> Result<IconImage> {
+    // SAFETY: structure de sortie sans pointeur à respecter : des zéros sont valides.
+    let mut info: ICONINFO = unsafe { std::mem::zeroed() };
+    // SAFETY: icône valide ; les bitmaps rendus sont confiés à `Bitmap` juste après.
+    if unsafe { GetIconInfo(icon.0, &mut info) } == 0 {
+        bail!("icône illisible");
+    }
+    let mask = Bitmap(info.hbmMask);
+    if info.hbmColor.is_null() {
+        bail!("icône monochrome");
+    }
+    let color = Bitmap(info.hbmColor);
+    let mut image = read_bitmap(&color)?;
+    if let Ok(mask) = read_bitmap(&mask)
+        && mask.rgba.len() == image.rgba.len()
+    {
+        apply_icon_mask(&mut image.rgba, &mask.rgba);
+    }
+    Ok(image)
 }
 
 // --- Menu contextuel ------------------------------------------------------------
@@ -426,28 +547,88 @@ fn release_button(hwnd: windows_sys::Win32::Foundation::HWND) {
     unsafe { PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam) };
 }
 
+/// Source du glisser : celle du Shell par défaut (relâcher = déposer, Échap =
+/// annuler), sauf pour des éléments du bureau lâchés sur le bureau. L'Explorateur y
+/// verrait un fichier déplacé vers son propre dossier et répondrait qu'il existe déjà :
+/// le dépôt est annulé, et le point du lâcher noté pour que Tidy rende lui-même les
+/// éléments au bureau.
+#[windows_core::implement(IDropSource)]
+struct DropSource {
+    /// Tous les éléments glissés sont des éléments du bureau.
+    from_desktop: bool,
+    /// Point du lâcher sur le bureau (pixels physiques), si le dépôt y a été annulé.
+    on_desktop: Rc<Cell<Option<windows_sys::Win32::Foundation::POINT>>>,
+}
+
+impl IDropSource_Impl for DropSource_Impl {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if escape.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.contains(MK_LBUTTON) {
+            return S_OK;
+        }
+        if self.from_desktop {
+            let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            // SAFETY: sortie locale.
+            unsafe { GetCursorPos(&mut p) };
+            if desktop::is_desktop_at(p) {
+                self.on_desktop.set(Some(p));
+                return DRAGDROP_S_CANCEL;
+            }
+        }
+        DRAGDROP_S_DROP
+    }
+
+    fn GiveFeedback(&self, _effect: DROPEFFECT) -> HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Tous ces chemins sont-ils des éléments du bureau (de l'utilisateur ou public) ?
+fn all_on_desktop(paths: &[PathBuf]) -> bool {
+    let dirs = tidy_core::store::desktop_dirs();
+    let same = |a: &Path, b: &Path| {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    };
+    paths.iter().all(|path| {
+        path.parent()
+            .is_some_and(|parent| dirs.iter().any(|d| same(d.as_path(), parent)))
+    })
+}
+
 /// Glisser-déposer de ces fichiers vers une autre fenêtre (Explorateur, appli). Rend
 /// la main quand l'utilisateur lâche (ou annule avec Échap).
-pub fn start_drag(window_title: &str, paths: &[PathBuf]) -> Result<bool> {
+pub fn start_drag(window_title: &str, paths: &[PathBuf]) -> Result<FileDragEnd> {
     if paths.is_empty() {
-        return Ok(false);
+        return Ok(FileDragEnd::Unavailable);
     }
     let _ole = Ole::init()?;
     let hwnd = owner(window_title)?;
     let pidls = pidls(paths)?;
     let data = data_object(&pidls)?;
+    let on_desktop = Rc::new(Cell::new(None));
+    let source: IDropSource = DropSource {
+        from_desktop: all_on_desktop(paths),
+        on_desktop: on_desktop.clone(),
+    }
+    .into();
     // La cible choisit : déplacer (même disque), copier ou créer un raccourci. Tidy ne
     // supprime jamais rien après coup (un « déplacement optimisé » est fait par la
     // cible elle-même).
     let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-    // SAFETY: objet de données valide ; source nulle = source par défaut du Shell
-    // (bouton relâché → dépôt, Échap → annulation), image de glisser fournie par le
-    // Shell. Boucle modale sur ce thread.
-    let result = unsafe { SHDoDragDrop(Some(hwnd), &data, None::<&IDropSource>, allowed) };
+    // SAFETY: objet de données et source valides pendant l'appel ; image de glisser
+    // fournie par le Shell. Boucle modale sur ce thread.
+    let result = unsafe { SHDoDragDrop(Some(hwnd), &data, &source, allowed) };
     release_button(hwnd.0);
+    if let Some(p) = on_desktop.get() {
+        log::debug!("glisser-déposer lâché sur le bureau : rendu par Tidy");
+        return Ok(FileDragEnd::OnDesktop(screens::to_points(p)));
+    }
     let effect = result.context("glisser-déposer du Shell")?;
     log::debug!("glisser-déposer terminé (effet {})", effect.0);
-    Ok(true)
+    Ok(FileDragEnd::Done)
 }
 
 #[cfg(test)]

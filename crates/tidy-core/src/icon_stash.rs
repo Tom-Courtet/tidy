@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::geometry::Point;
 use crate::store::{Store, Versioned};
 
 /// Position d'une icône dans la vue du bureau (unités du système, opaques ici).
@@ -61,6 +62,12 @@ pub trait DesktopIcons {
     }
     fn set_snap_to_grid(&self, _on: bool) -> Result<()> {
         Ok(())
+    }
+    /// Position d'une icône lâchée au point `at` de l'écran (coordonnées globales en
+    /// points), décalée de `index` places vers le bas s'il y en a plusieurs. `None` :
+    /// inconnue (l'icône retrouve alors sa place d'avant).
+    fn spot_at(&self, _at: Point, _index: usize) -> Option<IconPos> {
+        None
     }
 }
 
@@ -233,6 +240,28 @@ pub fn sync(store: &Store, icons: &dyn DesktopIcons, boxed: &[PathBuf]) -> Resul
         store.save(&stash)?;
     }
     Ok(report)
+}
+
+/// Icônes sur le point d'être rendues au bureau à l'endroit où on les a lâchées : la
+/// position d'origine notée devient `spots`, que la synchronisation suivante leur
+/// donne. Une icône sans entrée au journal (pas encore masquée) n'est pas notée.
+pub fn set_return_spots(store: &Store, spots: &[(PathBuf, IconPos)]) -> Result<()> {
+    let _lock = lock(store)?;
+    if spots.is_empty() || !store.path_of::<IconStash>().exists() {
+        return Ok(());
+    }
+    let mut stash: IconStash = store.try_load()?;
+    let mut changed = false;
+    for (path, spot) in spots {
+        if let Some((_, original)) = stash.original.iter_mut().find(|(p, _)| same(p, path)) {
+            *original = *spot;
+            changed = true;
+        }
+    }
+    if changed {
+        store.save(&stash)?;
+    }
+    Ok(())
 }
 
 /// Rend toutes les icônes masquées par Tidy.
@@ -492,6 +521,25 @@ mod tests {
         let report = sync(&store, &fake, &boxed).unwrap();
         assert_eq!(report.hidden, 0);
         assert_eq!(written(), before);
+    }
+
+    #[test]
+    fn returned_icons_go_where_they_were_dropped() {
+        let (_dir, store) = store();
+        let a = r"C:\Bureau\a.pdf";
+        let b = r"C:\Bureau\b.pdf";
+        let fake = Fake::with(&[(a, 10, 20), (b, 30, 40)]);
+        sync(&store, &fake, &[PathBuf::from(a)]).unwrap();
+        let spot = IconPos { x: 500, y: 300 };
+        // Casse différente : même icône. `b` n'est pas masquée : rien à noter.
+        let spots = [
+            (PathBuf::from(r"c:\bureau\A.pdf"), spot),
+            (PathBuf::from(b), spot),
+        ];
+        set_return_spots(&store, &spots).unwrap();
+        sync(&store, &fake, &[]).unwrap();
+        assert_eq!(fake.pos(a), spot);
+        assert_eq!(fake.pos(b), IconPos { x: 30, y: 40 });
     }
 
     #[test]

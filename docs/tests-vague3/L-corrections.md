@@ -81,3 +81,20 @@ Journaux : `<données>\logs\`.
 - [ ] Vue en liste, menu ☰ > Affichage : « Afficher la taille », « … la date de modification », « … le type » ; chaque colonne apparaît ou disparaît, et se cache d'elle-même si la boîte est étroite.
 - [ ] Ancienne boîte en liste : la taille reste affichée comme avant.
 - [ ] Bouger la souris vite au-dessus de plusieurs boîtes (et ailleurs) : pas de saccade de la souris, y compris sur un PC modeste.
+
+## Retours du 01/12 (suite) : sortir d'une boîte, icônes qui reviennent, logos
+- [ ] Glisser un fichier ou un raccourci d'une boîte sur le bureau : aucun message « existe déjà » ; il quitte la boîte et son icône réapparaît là où on l'a lâché.
+- [ ] Même chose avec plusieurs éléments sélectionnés : ils reviennent les uns sous les autres.
+- [ ] Glisser la Corbeille d'une boîte sur le bureau : elle quitte la boîte et revient sur le bureau.
+- [ ] Glisser un fichier d'une boîte vers un dossier de l'Explorateur ou une autre boîte : comportement inchangé (déplacé, copié ou rangé).
+- [ ] Glisser un fichier d'un portail sur le bureau : l'Explorateur le déplace ou le copie comme avant.
+- [ ] Déplacer une icône sur le bureau de Windows : si des icônes rangées réapparaissent, elles disparaissent en une à deux secondes (journal : « icônes rangées : N masquées »).
+- [ ] Raccourcis Word, Visio… (bureau public compris) dans une boîte : leur logo s'affiche, au plus tard après une vingtaine de secondes. Sinon, joindre les lignes « icône de … » du journal.
+- [ ] Fenêtre principale > Boîtes : l'interrupteur « Boîte cachée » est à côté de la corbeille, sans déplier la carte ; il cache et montre la boîte.
+- [ ] Redimensionner une boîte par un bord où des icônes touchent le bord (bas, côtés) : la boîte change de taille, aucune icône n'est sélectionnée ni glissée, et le clic suivant marche sans Échap.
+- [ ] Raccourcis Word, Excel, PowerPoint, Edge, Chrome… dans une boîte : leur vrai logo, pas la page blanche de Windows (aussi après avoir relancé Tidy).
+- [ ] Redimensionner une boîte en grille par un bord ou un coin : elle grandit et rétrécit d'une colonne ou d'une ligne entière à la fois, sans colonne coupée ; ses cases restent alignées sur le bord. Même chose sur un écran à 125 % ou 150 %.
+- [ ] Boîte en liste : la hauteur va de ligne en ligne, la largeur reste libre.
+- [ ] Boîte avec onglets, portail, barre de titre masquée : les lignes tombent juste aussi.
+- [ ] Même nom sur le bureau public et sur ton Bureau (deux « Demarrer Creo.lnk ») : les deux apparaissent ; glisser celui du bureau dans une boîte le range lui (il quitte le bureau), sans toucher à l'autre, déjà rangé ailleurs.
+- [ ] Ce doublon dans une boîte : son nom s'affiche sans préfixe, son logo est le bon, il s'ouvre ; le remettre sur le bureau le fait réapparaître.
