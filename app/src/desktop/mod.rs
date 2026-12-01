@@ -258,12 +258,13 @@ impl Channels {
         let (drop_tx, icon_drops) = mpsc::channel();
         let drop_tx = std::sync::Mutex::new(drop_tx);
         let wake = ctx.clone();
-        let watching = tidy_platform::current().watch_desktop_icon_drop(Box::new(move |at, names| {
-            if let Ok(tx) = drop_tx.lock() {
-                let _ = tx.send((at, names));
-            }
-            wake.request_repaint();
-        }));
+        let watching =
+            tidy_platform::current().watch_desktop_icon_drop(Box::new(move |at, names| {
+                if let Ok(tx) = drop_tx.lock() {
+                    let _ = tx.send((at, names));
+                }
+                wake.request_repaint();
+            }));
         log::info!("icônes du bureau lâchées sur une boîte : {watching}");
         let (screens_tx, screens) = mpsc::channel();
         let screens_tx = std::sync::Mutex::new(screens_tx);
