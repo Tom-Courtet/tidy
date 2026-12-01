@@ -708,7 +708,10 @@ mod tests {
             crate::store::resolve_desktop_item(&dirs, "public:Même.txt"),
             Some(public.path().join("Même.txt"))
         );
-        assert_eq!(crate::store::desktop_file_name("public:Même.txt"), "Même.txt");
+        assert_eq!(
+            crate::store::desktop_file_name("public:Même.txt"),
+            "Même.txt"
+        );
         assert_eq!(crate::store::desktop_file_name("Même.txt"), "Même.txt");
         // Le bureau de l'utilisateur doit être lisible.
         assert!(scan_desktop(&[PathBuf::from("/dossier/absent")]).is_err());

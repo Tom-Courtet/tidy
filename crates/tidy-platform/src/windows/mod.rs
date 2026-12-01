@@ -169,7 +169,8 @@ impl DesktopPlatform for WindowsPlatform {
         let verb = wide("open");
         let file = wide(&text);
         // Dossier de travail, comme depuis l'Explorateur (scripts `.bat`).
-        let dir = shell::working_dir(path).map(|d| wide(&d.to_string_lossy()));
+        let dir = shell::working_dir(path);
+        let dir = dir.map(|d| wide(&d.to_string_lossy()));
         let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
         // SAFETY: chaînes terminées par un zéro, vivantes pendant l'appel (dossier :
         // nul ou `dir`) ; pas de fenêtre parente.

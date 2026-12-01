@@ -228,7 +228,8 @@ pub fn file_icon(path: &Path, size_px: u32, thumbnail: bool) -> Result<IconImage
 }
 
 fn is_link(path: &Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
 }
 
 /// Raccourci `.lnk` ouvert en lecture.
@@ -305,7 +306,8 @@ fn link_dir(path: &Path) -> Result<PathBuf> {
     unsafe { link.GetWorkingDirectory(&mut dir)? };
     let dir = from_wide(&dir);
     if !dir.is_empty() {
-        return Ok(PathBuf::from(expand_env(&dir, |var| std::env::var(var).ok())));
+        let dir = expand_env(&dir, |var| std::env::var(var).ok());
+        return Ok(PathBuf::from(dir));
     }
     let target = link_target(&link)?;
     // SAFETY: élément absolu valide, gardé en vie par `target` pendant l'appel.
