@@ -199,7 +199,8 @@ pub(super) fn icon_spot(at: Point, index: usize) -> Option<IconPos> {
 fn spot_in(p: POINT, index: usize, cell: (i32, i32), size: (i32, i32)) -> IconPos {
     let (w, h) = (cell.0.max(1), cell.1.max(1));
     let x = (p.x - w / 2).clamp(0, (size.0 - w).max(0));
-    let y = (p.y - h / 3 + h * index as i32).clamp(0, (size.1 - h).max(0));
+    let top = p.y - h / 3 + h * index as i32;
+    let y = top.clamp(0, (size.1 - h).max(0));
     IconPos { x, y }
 }
 

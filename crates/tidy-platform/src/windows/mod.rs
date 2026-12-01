@@ -168,15 +168,19 @@ impl DesktopPlatform for WindowsPlatform {
         }
         let verb = wide("open");
         let file = wide(&text);
-        // SAFETY: chaînes terminées par un zéro, vivantes pendant l'appel ; pas de
-        // fenêtre parente.
+        // Dossier de travail, comme depuis l'Explorateur (scripts `.bat`).
+        let dir = shell::working_dir(path);
+        let dir = dir.map(|d| wide(&d.to_string_lossy()));
+        let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
+        // SAFETY: chaînes terminées par un zéro, vivantes pendant l'appel (dossier :
+        // nul ou `dir`) ; pas de fenêtre parente.
         let result = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 verb.as_ptr(),
                 file.as_ptr(),
                 std::ptr::null(),
-                std::ptr::null(),
+                dir_ptr,
                 SW_SHOWNORMAL,
             )
         };
