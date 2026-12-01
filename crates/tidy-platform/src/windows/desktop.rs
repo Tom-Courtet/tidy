@@ -33,6 +33,10 @@
 //! système. Le même crochet repère l'appui sur une icône (sélection non vide juste
 //! après), puis le relâchement assez loin, hors du bureau : les icônes sélectionnées à
 //! ce moment sont celles qui ont été glissées.
+//!
+//! Icônes déplacées sur le bureau : l'Explorateur peut alors remettre à l'écran les
+//! icônes rangées par Tidy (hors de l'écran). Un relâchement assez loin, sur le bureau,
+//! après un appui sur une icône, le signale pour qu'elles soient aussitôt remasquées.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -40,14 +44,18 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use tidy_core::geometry::{Point, Rect};
+use tidy_core::icon_stash::IconPos;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetMessageW, GetParent,
-    GetSystemMetrics, HHOOK, IsWindowVisible, MSG, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
-    SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SendMessageTimeoutW, SetWindowsHookExW, ShowWindow,
-    UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
+    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect,
+    GetMessageW, GetParent, GetSystemMetrics, HHOOK, IsWindowVisible, MSG, MSLLHOOKSTRUCT,
+    SM_CXDOUBLECLK, SM_CXICONSPACING, SM_CYDOUBLECLK, SM_CYICONSPACING, SMTO_ABORTIFHUNG, SW_HIDE,
+    SW_SHOW, SendMessageTimeoutW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
 };
 use windows_sys::core::BOOL;
 
@@ -150,6 +158,51 @@ fn is_desktop(hwnd: HWND) -> bool {
     }
 }
 
+/// Le point (pixels physiques) est-il sur le bureau de l'Explorateur ?
+pub(super) fn is_desktop_at(p: POINT) -> bool {
+    // SAFETY: point quelconque ; renvoie une fenêtre ou nul.
+    is_desktop(unsafe { WindowFromPoint(p) })
+}
+
+/// Position d'une icône lâchée en `at` (points), en coordonnées de la liste des
+/// icônes, décalée de `index` places vers le bas : sous la souris, dans la liste.
+pub(super) fn icon_spot(at: Point, index: usize) -> Option<IconPos> {
+    let view = folder_view();
+    if view.is_null() {
+        return None;
+    }
+    let (x, y, _, _) = screens::to_physical(Rect::new(at.x, at.y, 1.0, 1.0));
+    let mut p = POINT { x, y };
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: fenêtre de l'Explorateur (au pire, l'appel échoue) ; sortie locale.
+    if unsafe { ScreenToClient(view, &mut p) } == 0 {
+        return None;
+    }
+    // SAFETY: idem.
+    if unsafe { GetClientRect(view, &mut client) } == 0 {
+        return None;
+    }
+    // SAFETY: lecture d'un réglage du système, sans pointeur.
+    let w = unsafe { GetSystemMetrics(SM_CXICONSPACING) };
+    // SAFETY: idem.
+    let h = unsafe { GetSystemMetrics(SM_CYICONSPACING) };
+    Some(spot_in(p, index, (w, h), (client.right, client.bottom)))
+}
+
+/// Calcul de [`icon_spot`] : `p` dans la liste, cases de taille `cell`, liste de
+/// taille `size`. L'icône est centrée sous la souris et reste dans la liste.
+fn spot_in(p: POINT, index: usize, cell: (i32, i32), size: (i32, i32)) -> IconPos {
+    let (w, h) = (cell.0.max(1), cell.1.max(1));
+    let x = (p.x - w / 2).clamp(0, (size.0 - w).max(0));
+    let y = (p.y - h / 3 + h * index as i32).clamp(0, (size.1 - h).max(0));
+    IconPos { x, y }
+}
+
 /// Aucune icône sélectionnée (ou icônes masquées) : le double-clic était sur le vide.
 fn nothing_selected() -> bool {
     selected_count().is_none_or(|count| count == 0)
@@ -186,6 +239,7 @@ static LAST_CLICK: Mutex<Option<(u32, POINT)>> = Mutex::new(None);
 
 static ON_DRAG: OnceLock<RectCallback> = OnceLock::new();
 static ON_ICON_DROP: OnceLock<IconDropCallback> = OnceLock::new();
+static ON_ICON_MOVE: OnceLock<Callback> = OnceLock::new();
 /// Appui en cours sur le bureau, candidat au rectangle de sélection (sur le vide) ou au
 /// glisser d'icônes (sur une icône).
 static PRESS: Mutex<Option<Press>> = Mutex::new(None);
@@ -254,7 +308,7 @@ fn on_double_click_press(on_desktop: bool, click: (u32, POINT)) {
 /// Appui : candidat au rectangle si le bureau est visé. La sélection est lue à part, un
 /// court instant après (le crochet ne doit pas attendre l'Explorateur).
 fn on_drag_press(on_desktop: bool, start: POINT) {
-    if ON_DRAG.get().is_none() && ON_ICON_DROP.get().is_none() {
+    if !watching_release() {
         return;
     }
     let mut press = PRESS.lock().unwrap_or_else(|p| p.into_inner());
@@ -307,15 +361,26 @@ fn on_drag_release(end: POINT) {
     });
 }
 
-/// Icônes glissées depuis le bureau puis lâchées assez loin, hors du bureau : les icônes
-/// sélectionnées (celles qu'on a glissées) sont lues à part, puis signalées.
+/// Un rappel attend-il le relâchement du bouton ?
+fn watching_release() -> bool {
+    ON_DRAG.get().is_some() || ON_ICON_DROP.get().is_some() || ON_ICON_MOVE.get().is_some()
+}
+
+/// Icônes glissées depuis le bureau puis lâchées assez loin : sur le bureau, le
+/// déplacement est signalé ; ailleurs, les icônes sélectionnées (celles qu'on a
+/// glissées) sont lues à part, puis signalées.
 fn on_icon_release(start: POINT, end: POINT) {
-    if ON_ICON_DROP.get().is_none() {
+    let far = (end.x - start.x).abs() >= ICON_DRAG_MIN || (end.y - start.y).abs() >= ICON_DRAG_MIN;
+    if !far {
         return;
     }
-    let far = (end.x - start.x).abs() >= ICON_DRAG_MIN || (end.y - start.y).abs() >= ICON_DRAG_MIN;
-    // SAFETY: point reçu du système ; renvoie une fenêtre ou nul.
-    if !far || is_desktop(unsafe { WindowFromPoint(end) }) {
+    if is_desktop_at(end) {
+        if let Some(callback) = ON_ICON_MOVE.get() {
+            callback();
+        }
+        return;
+    }
+    if ON_ICON_DROP.get().is_none() {
         return;
     }
     std::thread::spawn(move || {
@@ -348,7 +413,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let on_desktop = is_desktop(target);
             on_double_click_press(on_desktop, (info.time, info.pt));
             on_drag_press(on_desktop, info.pt);
-        } else if ON_DRAG.get().is_some() || ON_ICON_DROP.get().is_some() {
+        } else if watching_release() {
             on_drag_release(info.pt);
         }
     }
@@ -439,9 +504,29 @@ pub fn watch_icon_drop(on_drop: IconDropCallback) -> bool {
     install_hook()
 }
 
+pub fn watch_icon_move(on_move: Callback) -> bool {
+    if ON_ICON_MOVE.set(on_move).is_err() {
+        return true;
+    }
+    install_hook()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_icon_lands_under_the_mouse_inside_the_view() {
+        // Cases de 80 × 100, liste de 1920 × 1080.
+        let at = |x, y, index| spot_in(POINT { x, y }, index, (80, 100), (1920, 1080));
+        let pos = |x, y| IconPos { x, y };
+        assert_eq!(at(500, 300, 0), pos(460, 267));
+        // Plusieurs icônes : les suivantes en dessous.
+        assert_eq!(at(500, 300, 1), pos(460, 367));
+        // Près des bords : gardée dans la liste.
+        assert_eq!(at(5, 5, 0), pos(0, 0));
+        assert_eq!(at(1919, 1079, 2), pos(1840, 980));
+    }
 
     #[test]
     fn double_click_needs_time_and_distance() {

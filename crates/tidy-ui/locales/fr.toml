@@ -206,7 +206,6 @@ delete_body = "Les éléments reviennent sur le bureau, aucun fichier n'est supp
 delete_confirm = "Supprimer la boîte"
 drop_outside = "{n} élément(s) venu(s) d'ailleurs : Tidy ne range que les éléments du bureau, rien n'a été copié ni déplacé."
 drop_portal = "Un portail montre un dossier : Tidy n'y copie ni n'y déplace aucun fichier."
-drag_out_unavailable = "Pour rendre un élément au bureau : clic droit, puis « Retirer de la boîte »."
 pick_folder = "Dossier du portail"
 portal_on_desktop = "Le bureau lui-même ne peut pas être un portail : ses éléments se rangent dans les boîtes."
 portal_empty = "Dossier vide"

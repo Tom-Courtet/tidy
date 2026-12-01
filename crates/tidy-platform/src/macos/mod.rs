@@ -22,7 +22,8 @@ use tidy_core::geometry::{Point, Rect};
 use tidy_core::screen::Screen;
 
 use crate::{
-    Callback, DesktopPlatform, IconImage, LoginState, RectCallback, SessionCallback, SurfaceLevel,
+    Callback, DesktopPlatform, FileDragEnd, IconImage, LoginState, RectCallback, SessionCallback,
+    SurfaceLevel,
 };
 
 pub struct MacPlatform;
@@ -73,8 +74,13 @@ impl DesktopPlatform for MacPlatform {
             .ok()
     }
 
-    fn start_file_drag(&self, window_title: &str, paths: &[PathBuf]) -> Result<bool> {
-        files::start_drag(window_title, paths)
+    fn start_file_drag(&self, window_title: &str, paths: &[PathBuf]) -> Result<FileDragEnd> {
+        let started = files::start_drag(window_title, paths)?;
+        Ok(if started {
+            FileDragEnd::Done
+        } else {
+            FileDragEnd::Unavailable
+        })
     }
 
     fn trash(&self, paths: &[PathBuf]) -> Result<()> {

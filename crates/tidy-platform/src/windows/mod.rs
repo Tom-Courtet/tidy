@@ -12,6 +12,7 @@
 //! - [`session`] : verrouillage de la session, veille, inactivité (lot F).
 //! - [`wallpaper`] : fonds d'écran (lot J).
 //! - [`install`] : installation et désinstallation (lot K).
+//! - [`sizing`] : redimensionnement des boîtes par colonnes et lignes entières.
 
 mod desktop;
 mod glass;
@@ -22,6 +23,7 @@ pub(crate) mod registry;
 mod screens;
 mod session;
 mod shell;
+mod sizing;
 mod wallpaper;
 mod watch;
 mod window;
@@ -42,7 +44,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::core::BOOL;
 
 use crate::{
-    Callback, DesktopPlatform, IconImage, LoginState, RectCallback, SessionCallback, SurfaceLevel,
+    Callback, DesktopPlatform, FileDragEnd, IconImage, LoginState, RectCallback, ResizeStep,
+    SessionCallback, SurfaceLevel,
 };
 
 pub struct WindowsPlatform;
@@ -106,7 +109,7 @@ impl DesktopPlatform for WindowsPlatform {
 
     fn file_icon(&self, path: &Path, size_px: u32, thumbnail: bool) -> Option<IconImage> {
         shell::file_icon(path, size_px, thumbnail)
-            .inspect_err(|e| log::debug!("icône de {} : {e:#}", path.display()))
+            .inspect_err(|e| log::info!("icône de {} : {e:#}", path.display()))
             .ok()
     }
 
@@ -114,7 +117,7 @@ impl DesktopPlatform for WindowsPlatform {
         shell::show_menu(window_title, paths)
     }
 
-    fn start_file_drag(&self, window_title: &str, paths: &[PathBuf]) -> Result<bool> {
+    fn start_file_drag(&self, window_title: &str, paths: &[PathBuf]) -> Result<FileDragEnd> {
         shell::start_drag(window_title, paths)
     }
 
@@ -134,8 +137,16 @@ impl DesktopPlatform for WindowsPlatform {
         desktop::watch_icon_drop(on_drop)
     }
 
+    fn watch_desktop_icon_move(&self, on_move: Callback) -> bool {
+        desktop::watch_icon_move(on_move)
+    }
+
     fn stop_desktop_watch(&self) {
         desktop::unhook();
+    }
+
+    fn set_resize_step(&self, title: &str, step: Option<ResizeStep>) -> bool {
+        sizing::set_step(title, step)
     }
 
     fn raise_desktop_surface(&self, title: &str, raised: bool) {

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use tidy_core::geometry::Point;
 use tidy_core::icon_stash::{self, DesktopIcons, IconPos, IconStash, SyncReport};
 use tidy_core::settings::{DesktopMode, Settings};
 use tidy_core::store::{desktop_dirs, resolve_desktop_item};
@@ -114,6 +115,10 @@ impl DesktopIcons for Named {
     fn set_snap_to_grid(&self, on: bool) -> Result<()> {
         self.inner.set_snap_to_grid(on)
     }
+
+    fn spot_at(&self, at: Point, index: usize) -> Option<IconPos> {
+        self.inner.spot_at(at, index)
+    }
 }
 
 /// Chemins des éléments rangés dans une boîte (bureau de l'utilisateur ou bureau
@@ -124,15 +129,18 @@ pub fn boxed_paths(state: &DesktopState) -> Vec<PathBuf> {
         .boxes
         .iter()
         .flat_map(|b| b.items())
-        .filter_map(|item| {
-            // Élément système (Corbeille…) : nommé `::{CLSID}` (voir `Named`).
-            if system_items::is_system(&item.0) {
-                Some(PathBuf::from(&item.0))
-            } else {
-                resolve_desktop_item(&dirs, &item.0)
-            }
-        })
+        .filter_map(|item| item_path(&dirs, &item.0))
         .collect()
+}
+
+/// Chemin d'un élément rangé sous le nom `name`.
+fn item_path(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    // Élément système (Corbeille…) : nommé `::{CLSID}` (voir `Named`).
+    if system_items::is_system(name) {
+        Some(PathBuf::from(name))
+    } else {
+        resolve_desktop_item(dirs, name)
+    }
 }
 
 /// Masque les icônes rangées et rend les autres. `None` : pas disponible sur cet OS.
@@ -260,6 +268,25 @@ pub fn rescue_offscreen(store: &Store) -> usize {
             log::error!("icônes hors de l'écran non ramenées : {e:#}");
             0
         }
+    }
+}
+
+/// Éléments sortis d'une boîte en les lâchant sur le bureau, en `at` : leurs icônes
+/// y reviendront (Windows) à la prochaine synchronisation, au lieu de leur place
+/// d'avant le rangement. Noms tels que rangés dans les boîtes.
+pub fn return_at(store: &Store, names: &[String], at: Point) {
+    let Some(icons) = Named::current() else {
+        return;
+    };
+    let dirs = desktop_dirs();
+    let spots: Vec<(PathBuf, IconPos)> = names
+        .iter()
+        .filter_map(|name| item_path(&dirs, name))
+        .enumerate()
+        .filter_map(|(i, path)| Some((path, icons.spot_at(at, i)?)))
+        .collect();
+    if let Err(e) = icon_stash::set_return_spots(store, &spots) {
+        log::warn!("place des icônes rendues au bureau : {e:#}");
     }
 }
 
