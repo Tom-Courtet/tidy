@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
     CSIDL_DESKTOP, FWF_AUTOARRANGE, FWF_SNAPTOGRID, IFolderView, IFolderView2, IShellBrowser,
     IShellFolder, IShellWindows, SHGDN_FORPARSING, SID_STopLevelBrowser, SVGIO_ALLVIEW,
-    SVSI_POSITIONITEM, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows, StrRetToStrW,
+    SVSI_POSITIONITEM, SVSI_SELECT, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows, StrRetToStrW,
 };
 use windows::core::{Interface, PWSTR};
 
@@ -103,6 +103,21 @@ fn list(view: &IFolderView) -> Result<Vec<(Pidl, PathBuf, IconPos)>> {
         }
         Ok(out)
     }
+}
+
+/// Chemins complets (noms d'analyse) des icônes sélectionnées sur le bureau.
+pub(super) fn selected() -> Result<Vec<PathBuf>> {
+    let view = folder_view()?;
+    let state_view: IFolderView2 = view.cast()?;
+    let mut out = Vec::new();
+    for (pidl, path, _) in list(&view)? {
+        // SAFETY: élément de cette vue, gardé en vie par `pidl` pendant l'appel.
+        let state = unsafe { state_view.GetSelectionState(pidl.0) }.unwrap_or(0);
+        if state & SVSI_SELECT.0 as u32 != 0 {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 fn same(a: &std::path::Path, b: &std::path::Path) -> bool {

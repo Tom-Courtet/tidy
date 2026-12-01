@@ -27,6 +27,12 @@
 //! rectangle tracé très vite (icône attrapée avant la vérification) ou avec Ctrl (la
 //! sélection précédente reste) n'est pas signalé, ni un rectangle tracé icônes
 //! masquées.
+//!
+//! Icônes lâchées hors du bureau : la Corbeille, Ce PC… ne se déposent pas comme des
+//! fichiers (aucun chemin), une boîte ne les reçoit donc pas par le glisser-déposer du
+//! système. Le même crochet repère l'appui sur une icône (sélection non vide juste
+//! après), puis le relâchement assez loin, hors du bureau : les icônes sélectionnées à
+//! ce moment sont celles qui ont été glissées.
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -38,8 +44,8 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetParent,
-    GetSystemMetrics, HHOOK, IsWindowVisible, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetMessageW, GetParent,
+    GetSystemMetrics, HHOOK, IsWindowVisible, MSG, MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
     SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOW, SendMessageTimeoutW, SetWindowsHookExW, ShowWindow,
     UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
 };
@@ -47,7 +53,7 @@ use windows_sys::core::BOOL;
 
 use super::{from_wide, screens, wide};
 use crate::convert::{MIN_SELECTION_SIDE, selection_rect};
-use crate::{Callback, RectCallback};
+use crate::{Callback, IconDropCallback, RectCallback};
 
 /// `LVM_GETSELECTEDCOUNT` (commctrl.h).
 const LVM_GETSELECTEDCOUNT: u32 = 0x1032;
@@ -57,6 +63,8 @@ const SELECTION_DELAY: Duration = Duration::from_millis(80);
 /// l'Explorateur ait traité l'appui, assez court pour que le rectangle n'ait pas encore
 /// attrapé d'icône.
 const PRESS_DELAY: Duration = Duration::from_millis(60);
+/// Distance minimale (pixels) entre l'appui et le relâchement pour un glisser d'icône.
+const ICON_DRAG_MIN: i32 = 8;
 
 fn class_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
@@ -177,7 +185,9 @@ static ON_DOUBLE_CLICK: OnceLock<Callback> = OnceLock::new();
 static LAST_CLICK: Mutex<Option<(u32, POINT)>> = Mutex::new(None);
 
 static ON_DRAG: OnceLock<RectCallback> = OnceLock::new();
-/// Appui en cours sur le bureau, candidat au rectangle de sélection.
+static ON_ICON_DROP: OnceLock<IconDropCallback> = OnceLock::new();
+/// Appui en cours sur le bureau, candidat au rectangle de sélection (sur le vide) ou au
+/// glisser d'icônes (sur une icône).
 static PRESS: Mutex<Option<Press>> = Mutex::new(None);
 /// Numéro du dernier appui (pour ignorer une vérification arrivée trop tard).
 static PRESS_ID: AtomicU64 = AtomicU64::new(0);
@@ -188,6 +198,9 @@ struct Press {
     start: POINT,
     /// Sélection vide juste après l'appui ? `None` : pas encore vérifié.
     on_empty: Option<bool>,
+    /// Icônes visibles et au moins une sélectionnée juste après l'appui : l'appui est
+    /// tombé sur une icône.
+    on_icon: bool,
 }
 
 /// Deux clics forment-ils un double-clic (délai et distance du système) ?
@@ -241,7 +254,7 @@ fn on_double_click_press(on_desktop: bool, click: (u32, POINT)) {
 /// Appui : candidat au rectangle si le bureau est visé. La sélection est lue à part, un
 /// court instant après (le crochet ne doit pas attendre l'Explorateur).
 fn on_drag_press(on_desktop: bool, start: POINT) {
-    if ON_DRAG.get().is_none() {
+    if ON_DRAG.get().is_none() && ON_ICON_DROP.get().is_none() {
         return;
     }
     let mut press = PRESS.lock().unwrap_or_else(|p| p.into_inner());
@@ -254,25 +267,32 @@ fn on_drag_press(on_desktop: bool, start: POINT) {
         id,
         start,
         on_empty: None,
+        on_icon: false,
     });
     std::thread::spawn(move || {
         std::thread::sleep(PRESS_DELAY);
-        let on_empty = selected_count() == Some(0);
+        let count = selected_count();
         let mut press = PRESS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = press.as_mut()
             && p.id == id
         {
-            p.on_empty = Some(on_empty);
+            p.on_empty = Some(count == Some(0));
+            p.on_icon = count.is_some_and(|n| n > 0);
         }
     });
 }
 
-/// Relâchement : rectangle signalé si l'appui était sur le vide et assez loin.
+/// Relâchement : rectangle signalé si l'appui était sur le vide et assez loin ; icônes
+/// lâchées si l'appui était sur une icône.
 fn on_drag_release(end: POINT) {
     let Some(press) = PRESS.lock().unwrap_or_else(|p| p.into_inner()).take() else {
         return;
     };
-    if press.on_empty != Some(true) {
+    if press.on_icon {
+        on_icon_release(press.start, end);
+        return;
+    }
+    if press.on_empty != Some(true) || ON_DRAG.get().is_none() {
         return;
     }
     // Conversion en points (énumère les écrans) et rappel hors du crochet.
@@ -283,6 +303,35 @@ fn on_drag_release(end: POINT) {
             && let Some(callback) = ON_DRAG.get()
         {
             callback(rect);
+        }
+    });
+}
+
+/// Icônes glissées depuis le bureau puis lâchées assez loin, hors du bureau : les icônes
+/// sélectionnées (celles qu'on a glissées) sont lues à part, puis signalées.
+fn on_icon_release(start: POINT, end: POINT) {
+    if ON_ICON_DROP.get().is_none() {
+        return;
+    }
+    let far = (end.x - start.x).abs() >= ICON_DRAG_MIN || (end.y - start.y).abs() >= ICON_DRAG_MIN;
+    // SAFETY: point reçu du système ; renvoie une fenêtre ou nul.
+    if !far || is_desktop(unsafe { WindowFromPoint(end) }) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let names = match super::icons::selected() {
+            Ok(names) => names,
+            Err(e) => {
+                log::debug!("icônes glissées depuis le bureau : {e:#}");
+                return;
+            }
+        };
+        if names.is_empty() {
+            return;
+        }
+        let at = screens::to_points(end);
+        if let Some(callback) = ON_ICON_DROP.get() {
+            callback(at, names);
         }
     });
 }
@@ -299,7 +348,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let on_desktop = is_desktop(target);
             on_double_click_press(on_desktop, (info.time, info.pt));
             on_drag_press(on_desktop, info.pt);
-        } else if ON_DRAG.get().is_some() {
+        } else if ON_DRAG.get().is_some() || ON_ICON_DROP.get().is_some() {
             on_drag_release(info.pt);
         }
     }
@@ -310,9 +359,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 /// Crochet souris installé (`HHOOK`), 0 sinon ou une fois retiré.
 static HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Retire le crochet souris (avant une attente longue du thread qui le porte, comme
-/// l'arrêt de l'agent) : un crochet bas niveau qui ne répond plus ralentit la souris
-/// de toute la session. Il n'est pas réinstallé.
+/// Retire le crochet souris (à l'arrêt) : un crochet bas niveau qui ne répond plus
+/// ralentit la souris de toute la session. Il n'est pas réinstallé.
 pub fn unhook() {
     let hook = HOOK.swap(0, Ordering::SeqCst);
     if hook != 0 {
@@ -325,27 +373,49 @@ pub fn unhook() {
     }
 }
 
-/// Installe le crochet souris, une fois par processus.
+/// Installe le crochet souris, une fois par processus, sur un thread à lui. Windows
+/// attend la réponse d'un crochet bas niveau à **chaque** mouvement de la souris : sur
+/// le thread de l'interface, occupé à dessiner les boîtes, toute la souris de la
+/// session saccaderait. Ce thread ne fait que pomper ses messages.
 fn install_hook() -> bool {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     *INSTALLED.get_or_init(|| {
-        // SAFETY: crochet global bas niveau, procédure dans cet exécutable ; il reste
-        // installé jusqu'à la fin du processus. Le thread appelant pompe les messages
-        // (boucle de l'agent ou du bureau), condition des crochets bas niveau.
-        let hook = unsafe {
-            SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(mouse_hook),
-                GetModuleHandleW(std::ptr::null()),
-                0,
-            )
-        };
-        if hook.is_null() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("tidy-crochet-souris".into())
+            .spawn(move || hook_thread(&tx));
+        let installed = spawned.is_ok() && rx.recv().unwrap_or(false);
+        if !installed {
             log::warn!("crochet souris refusé : ni double-clic ni rectangle sur le bureau");
         }
-        HOOK.store(hook as usize, Ordering::SeqCst);
-        !hook.is_null()
+        installed
     })
+}
+
+/// Thread du crochet : l'installe, prévient `installed`, puis pompe les messages
+/// (condition des crochets bas niveau) jusqu'à la fin du processus.
+fn hook_thread(installed: &std::sync::mpsc::Sender<bool>) {
+    // SAFETY: crochet global bas niveau, procédure dans cet exécutable ; il reste
+    // installé jusqu'à la fin du processus (ou `unhook`).
+    let hook = unsafe {
+        SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse_hook),
+            GetModuleHandleW(std::ptr::null()),
+            0,
+        )
+    };
+    HOOK.store(hook as usize, Ordering::SeqCst);
+    let _ = installed.send(!hook.is_null());
+    if hook.is_null() {
+        return;
+    }
+    // SAFETY: structure de sortie de `GetMessageW`, sans pointeur à respecter : des
+    // zéros sont une valeur valide.
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // SAFETY: boucle de messages de ce thread ; `msg` est une sortie locale. Le crochet
+    // est appelé pendant `GetMessageW`.
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {}
 }
 
 pub fn watch_double_click(on_double_click: Callback) -> bool {
@@ -357,6 +427,13 @@ pub fn watch_double_click(on_double_click: Callback) -> bool {
 
 pub fn watch_drag(on_rect: RectCallback) -> bool {
     if ON_DRAG.set(on_rect).is_err() {
+        return true;
+    }
+    install_hook()
+}
+
+pub fn watch_icon_drop(on_drop: IconDropCallback) -> bool {
+    if ON_ICON_DROP.set(on_drop).is_err() {
         return true;
     }
     install_hook()

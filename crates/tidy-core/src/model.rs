@@ -109,6 +109,56 @@ pub enum ViewMode {
     List,
 }
 
+/// Vue en liste : colonnes affichées à droite du nom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListColumns {
+    /// Taille des fichiers.
+    pub size: bool,
+    /// Date de modification.
+    pub modified: bool,
+    /// Type (« PDF », « Dossier »…).
+    pub kind: bool,
+}
+
+impl Default for ListColumns {
+    fn default() -> Self {
+        Self {
+            size: true,
+            modified: false,
+            kind: false,
+        }
+    }
+}
+
+/// Une colonne de la vue en liste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListColumn {
+    Size,
+    Modified,
+    Kind,
+}
+
+impl ListColumns {
+    pub fn shows(&self, column: ListColumn) -> bool {
+        match column {
+            ListColumn::Size => self.size,
+            ListColumn::Modified => self.modified,
+            ListColumn::Kind => self.kind,
+        }
+    }
+
+    pub fn toggle(&mut self, column: ListColumn) {
+        let on = match column {
+            ListColumn::Size => &mut self.size,
+            ListColumn::Modified => &mut self.modified,
+            ListColumn::Kind => &mut self.kind,
+        };
+        *on = !*on;
+    }
+}
+
 /// Quand afficher le titre d'une boîte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -268,6 +318,9 @@ pub struct DeskBox {
     pub sort: SortOrder,
     #[serde(default)]
     pub view: ViewMode,
+    /// Vue en liste : colonnes affichées.
+    #[serde(default)]
+    pub list_columns: ListColumns,
     /// Enroulée : seule la barre de titre est visible.
     #[serde(default)]
     pub rolled_up: bool,
@@ -307,6 +360,7 @@ impl DeskBox {
             appearance: None,
             sort: SortOrder::default(),
             view: ViewMode::default(),
+            list_columns: ListColumns::default(),
             rolled_up: false,
             auto_roll: false,
             exclude_from_quick_hide: false,

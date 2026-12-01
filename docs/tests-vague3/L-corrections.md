@@ -72,3 +72,12 @@ Journaux : `<données>\logs\`.
 - [ ] Fenêtre principale > Boîtes : la boîte porte « cachée » ; l'interrupteur « Boîte cachée » la fait revenir.
 - [ ] Une boîte cachée avec un raccourci : le raccourci la montre un moment, puis elle se cache à nouveau.
 - [ ] « Ranger ici… » vers une boîte cachée : les nouveaux fichiers de ces catégories y vont et disparaissent du bureau.
+
+## Retours du 01/12 : Corbeille, icônes qui reviennent, colonnes, lenteurs
+- [ ] Glisser la Corbeille du bureau de Windows sur une boîte : elle entre dans la boîte et son icône quitte le bureau (même chose avec « Ce PC »).
+- [ ] Glisser une icône du bureau sur une autre icône du bureau, ou vers une autre appli : rien n'arrive dans les boîtes.
+- [ ] Menu ☰ > « Ajouter un élément système » > Corbeille : l'icône quitte bien le bureau. Sinon, joindre le journal (lignes « icônes rangées » et « éléments système vus… »).
+- [ ] Ranger des fichiers, puis F5 sur le bureau, nouveau fichier sur le bureau ou changement de résolution : les icônes rangées qui reviennent à l'écran disparaissent d'elles-mêmes en quelques secondes, sans glisser quoi que ce soit.
+- [ ] Vue en liste, menu ☰ > Affichage : « Afficher la taille », « … la date de modification », « … le type » ; chaque colonne apparaît ou disparaît, et se cache d'elle-même si la boîte est étroite.
+- [ ] Ancienne boîte en liste : la taille reste affichée comme avant.
+- [ ] Bouger la souris vite au-dessus de plusieurs boîtes (et ailleurs) : pas de saccade de la souris, y compris sur un PC modeste.
