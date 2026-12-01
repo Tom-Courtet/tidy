@@ -136,7 +136,7 @@ pub fn snap_sizing(rect: [i32; 4], edge: u32, step: &ResizeStep, scale: f32) -> 
     let [mut left, mut top, mut right, mut bottom] = rect;
     // WMSZ_LEFT, WMSZ_TOPLEFT, WMSZ_BOTTOMLEFT ; WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT.
     let moves_left = matches!(edge, 1 | 4 | 7);
-    let moves_top = matches!(edge, 3 | 4 | 5);
+    let moves_top = matches!(edge, 3..=5);
     let w = snap_length(right - left, step, 0, scale);
     let h = snap_length(bottom - top, step, 1, scale);
     if moves_left {
