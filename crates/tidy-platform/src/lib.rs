@@ -62,6 +62,10 @@ pub type Callback = Box<dyn Fn() + Send + Sync>;
 /// Rappel recevant un rectangle (coordonnées globales en points).
 pub type RectCallback = Box<dyn Fn(Rect) + Send + Sync>;
 
+/// Rappel d'icônes du bureau du système lâchées ailleurs : point du lâcher
+/// (coordonnées globales en points) et noms d'analyse des icônes glissées.
+pub type IconDropCallback = Box<dyn Fn(Point, Vec<std::path::PathBuf>) + Send + Sync>;
+
 /// Image RGBA (icône système, miniature).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IconImage {
@@ -149,6 +153,14 @@ pub trait DesktopPlatform: Send + Sync {
     /// du bureau du système (pour proposer « Créer une boîte »). À appeler sur le thread
     /// principal. `false` : pas disponible.
     fn watch_desktop_drag(&self, _on_rect: RectCallback) -> bool {
+        false
+    }
+
+    /// Prévient quand des icônes du bureau du système sont glissées puis lâchées hors
+    /// du bureau (sur une boîte, par exemple). Sert aux éléments que le système ne
+    /// dépose pas comme des fichiers (Corbeille, Ce PC…). À appeler sur le thread
+    /// principal. `false` : pas disponible.
+    fn watch_desktop_icon_drop(&self, _on_drop: IconDropCallback) -> bool {
         false
     }
 

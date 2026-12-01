@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tidy_core::category::Category;
 use tidy_core::geometry::Rect;
-use tidy_core::model::{BoxId, SortKey, ViewMode};
+use tidy_core::model::{BoxId, ListColumn, SortKey, ViewMode};
 
 /// Une demande de l'utilisateur. Les éléments sont désignés par leur nom dans le dossier
 /// de la boîte (le bureau, ou le dossier affiché par un portail).
@@ -95,6 +95,11 @@ pub enum Action {
     SetView {
         b: BoxId,
         view: ViewMode,
+    },
+    /// Vue en liste : afficher ou cacher une colonne.
+    ToggleListColumn {
+        b: BoxId,
+        column: ListColumn,
     },
     /// Ranger un élément système (Corbeille, Ce PC…) dans la boîte.
     AddSystemItem {

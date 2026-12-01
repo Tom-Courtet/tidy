@@ -16,7 +16,8 @@ use jiff::tz::TimeZone;
 use tidy_core::category::Category;
 use tidy_core::grid::{self, Cell};
 use tidy_core::model::{
-    Appearance, BoxId, BoxKind, DeskBox, ItemRef, SortKey, SortOrder, Tab, ViewMode,
+    Appearance, BoxId, BoxKind, DeskBox, ItemRef, ListColumn, ListColumns, SortKey, SortOrder, Tab,
+    ViewMode,
 };
 use tidy_core::rules::ItemInfo;
 use tidy_core::sort::{DateGroup, date_group_in, sort_items};
@@ -245,6 +246,57 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Date de modification courte : l'heure si c'est aujourd'hui, sinon la date.
+pub fn format_modified(modified: Timestamp, tz: &TimeZone, today: jiff::civil::Date) -> String {
+    let zoned = modified.to_zoned(tz.clone());
+    let format = if zoned.date() == today {
+        "%H:%M"
+    } else {
+        t!("box.date_format")
+    };
+    zoned.strftime(format).to_string()
+}
+
+/// Type affiché en liste : « Dossier », ou l'extension en capitales (« PDF »). Rien
+/// pour un élément système (Corbeille…).
+pub fn kind_label(info: &ItemInfo) -> String {
+    if tidy_core::system_items::is_system(&info.name) {
+        return String::new();
+    }
+    if info.is_dir {
+        return t!("box.kind_folder").to_owned();
+    }
+    match Path::new(&info.name).extension() {
+        Some(ext) => ext.to_string_lossy().to_uppercase(),
+        None => t!("box.kind_file").to_owned(),
+    }
+}
+
+/// Colonnes de la vue en liste, de droite à gauche, avec leur largeur en points.
+const LIST_COLUMNS: [(ListColumn, f32); 3] = [
+    (ListColumn::Size, 64.0),
+    (ListColumn::Modified, 76.0),
+    (ListColumn::Kind, 52.0),
+];
+/// Largeur gardée au nom au moins : les colonnes qui ne tiennent pas sont cachées.
+const LIST_NAME_MIN: f32 = 110.0;
+/// Écart entre deux colonnes.
+const LIST_GAP: f32 = 10.0;
+
+/// Colonnes affichées dans une ligne de libellé large de `width` (de droite à gauche,
+/// avec leur largeur), et largeur qui reste au nom.
+pub fn list_layout(columns: ListColumns, width: f32) -> (Vec<(ListColumn, f32)>, f32) {
+    let mut shown = Vec::new();
+    let mut name = width;
+    for (column, w) in LIST_COLUMNS {
+        if columns.shows(column) && name - w - LIST_GAP >= LIST_NAME_MIN {
+            name -= w + LIST_GAP;
+            shown.push((column, w));
+        }
+    }
+    (shown, name)
+}
+
 /// Façon de cliquer pour sélectionner.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClickMods {
@@ -349,6 +401,8 @@ pub struct ItemsView<'a> {
     pub b: BoxId,
     pub sections: &'a [Section],
     pub view: ViewMode,
+    /// Vue en liste : colonnes à afficher (si la place le permet).
+    pub columns: ListColumns,
     pub look: &'a Appearance,
     /// Dossier des éléments (bureau ou dossier du portail).
     pub dir: &'a ItemDir,
@@ -550,6 +604,8 @@ fn list(
         Sense::hover(),
     );
     let icon_size = 20.0;
+    let tz = TimeZone::system();
+    let today = Timestamp::now().to_zoned(tz.clone()).date();
     for (i, info) in section.items.iter().enumerate() {
         let row = Rect::from_min_size(area.min + vec2(0.0, i as f32 * ROW_H), vec2(width, ROW_H));
         if !ui.is_rect_visible(row) {
@@ -563,9 +619,31 @@ fn list(
             pos2(icon.right() + 8.0, row.top()),
             pos2(row.right() - 6.0, row.bottom()),
         );
+        let (shown, name_w) = list_layout(v.columns, label.width());
+        let name = Rect::from_min_size(label.min, vec2(name_w, label.height()));
         item(
-            ui, v, info, row, icon, label, false, order, st, icons, out, result,
+            ui, v, info, row, icon, name, false, order, st, icons, out, result,
         );
+        let mut right = label.right();
+        for (column, w) in shown {
+            let text = match column {
+                ListColumn::Size => (!info.is_dir).then(|| format_size(info.size)),
+                ListColumn::Modified => info.modified.map(|m| format_modified(m, &tz, today)),
+                ListColumn::Kind => Some(kind_label(info)),
+            };
+            if let Some(text) = text {
+                let cell = Rect::from_x_y_ranges(right - w..=right, label.y_range());
+                let painter = ui.painter_at(cell);
+                painter.text(
+                    pos2(right, label.center().y),
+                    Align2::RIGHT_CENTER,
+                    text,
+                    FontId::proportional(theme::SIZE_XS),
+                    theme::TEXT_DIM,
+                );
+            }
+            right -= w + LIST_GAP;
+        }
     }
 }
 
@@ -782,16 +860,6 @@ fn paint_label(ui: &Ui, v: &ItemsView, info: &ItemInfo, rect: Rect, grid: bool) 
         painter.galley_with_override_text_color(pos + vec2(0.0, 1.0), galley.clone(), theme::BG);
     }
     painter.galley(pos, galley, color);
-    // Liste : taille à droite, s'il y a la place.
-    if !grid && !info.is_dir && rect.width() > 240.0 {
-        painter.text(
-            rect.right_center(),
-            Align2::RIGHT_CENTER,
-            format_size(info.size),
-            FontId::proportional(theme::SIZE_XS),
-            theme::TEXT_DIM,
-        );
-    }
 }
 
 fn rename_field(
@@ -979,6 +1047,53 @@ mod tests {
         assert_eq!(format_size(25 * 1024 * 1024), "25 MB");
         tidy_ui::set_language(tidy_ui::Lang::Fr);
         assert_eq!(format_size(1536), "1,5 Ko");
+    }
+
+    #[test]
+    fn list_columns_give_way_to_the_name() {
+        let all = ListColumns {
+            size: true,
+            modified: true,
+            kind: true,
+        };
+        // Large : toutes, de droite à gauche.
+        let (shown, name) = list_layout(all, 500.0);
+        let order: Vec<ListColumn> = shown.iter().map(|(c, _)| *c).collect();
+        assert_eq!(
+            order,
+            [ListColumn::Size, ListColumn::Modified, ListColumn::Kind]
+        );
+        assert!(name >= LIST_NAME_MIN);
+        // Étroit : celles qui ne tiennent pas disparaissent, le nom garde sa place.
+        let (shown, name) = list_layout(all, 200.0);
+        assert_eq!(shown.len(), 1);
+        assert!(name >= LIST_NAME_MIN);
+        let (shown, name) = list_layout(all, 100.0);
+        assert!(shown.is_empty());
+        assert_eq!(name, 100.0);
+        // Colonne cachée : la suivante prend sa place.
+        let date_only = ListColumns {
+            size: false,
+            modified: true,
+            kind: false,
+        };
+        let (shown, _) = list_layout(date_only, 300.0);
+        assert_eq!(shown[0].0, ListColumn::Modified);
+    }
+
+    #[test]
+    fn kind_and_date_labels() {
+        assert_eq!(kind_label(&info("Rapport.pdf", 1, None)), "PDF");
+        assert!(!kind_label(&info("Dossier", 0, None)).is_empty());
+        let bin = system_item_info(tidy_core::system_items::ALL[0]);
+        assert_eq!(kind_label(&bin), "");
+        let tz = TimeZone::UTC;
+        let ts: Timestamp = "2026-12-01T09:05:00Z".parse().unwrap();
+        let today = ts.to_zoned(tz.clone()).date();
+        assert_eq!(format_modified(ts, &tz, today), "09:05");
+        let older: Timestamp = "2026-03-14T09:05:00Z".parse().unwrap();
+        let text = format_modified(older, &tz, today);
+        assert!(text.contains("2026") && text.contains("14"), "{text}");
     }
 
     #[test]

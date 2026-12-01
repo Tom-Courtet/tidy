@@ -151,6 +151,7 @@ pub fn sync(store: &Store, icons: &dyn DesktopIcons, boxed: &[PathBuf]) -> Resul
     // Lecture stricte : un journal illisible remplacé par un journal vide perdrait les
     // positions d'origine des icônes déjà masquées (elles resteraient hors de l'écran).
     let mut stash: IconStash = store.try_load()?;
+    let read = stash.clone();
     let current = icons.positions()?;
     let mut report = SyncReport {
         on_desktop: current.len(),
@@ -192,7 +193,10 @@ pub fn sync(store: &Store, icons: &dyn DesktopIcons, boxed: &[PathBuf]) -> Resul
         store.save(&stash)?;
         icons.set_auto_arrange(false)?;
     }
-    store.save(&stash)?;
+    // Rien de changé (vérification régulière) : pas d'écriture inutile.
+    if stash != read {
+        store.save(&stash)?;
+    }
     if !away.is_empty() {
         icons.move_icons(&away)?;
         report.hidden = away.len();
@@ -472,6 +476,22 @@ mod tests {
         assert!(fake.pos(r"C:\Bureau\a.pdf").is_offscreen());
         restore_all(&store, &fake).unwrap();
         assert_eq!(fake.pos(r"C:\Bureau\a.pdf"), IconPos { x: 10, y: 20 });
+    }
+
+    /// Vérification régulière sans changement : le journal n'est pas réécrit.
+    #[test]
+    fn nothing_changed_means_no_write() {
+        let (_dir, store) = store();
+        let fake = Fake::with(&[(r"C:\Bureau\a.pdf", 10, 20)]);
+        let boxed = [PathBuf::from(r"C:\Bureau\a.pdf")];
+        sync(&store, &fake, &boxed).unwrap();
+        let path = store.path_of::<IconStash>();
+        let written = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        let before = written();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let report = sync(&store, &fake, &boxed).unwrap();
+        assert_eq!(report.hidden, 0);
+        assert_eq!(written(), before);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 
 use egui::{Align2, CornerRadius, FontId, Sense, Ui, vec2};
 use tidy_core::category::Category;
-use tidy_core::model::{BoxId, BoxKind, DeskBox, SortKey, ViewMode};
+use tidy_core::model::{BoxId, BoxKind, DeskBox, ListColumn, SortKey, ViewMode};
 use tidy_ui::{icons, t, theme};
 
 use super::action::Action;
@@ -448,8 +448,25 @@ pub fn box_menu(b: &DeskBox, page: Page, cx: &MenuCx) -> Vec<Entry> {
                         view: ViewMode::List,
                     },
                 ),
-                Entry::Separator,
             ];
+            // Liste : colonnes à afficher à droite du nom.
+            if b.view == ViewMode::List {
+                e.push(Entry::Separator);
+                for column in [ListColumn::Size, ListColumn::Modified, ListColumn::Kind] {
+                    let (icon, label) = match column {
+                        ListColumn::Size => (icons::DRIVE, t!("box.column_size")),
+                        ListColumn::Modified => (icons::CALENDAR, t!("box.column_modified")),
+                        ListColumn::Kind => (icons::TAG, t!("box.column_kind")),
+                    };
+                    e.push(check(
+                        icon,
+                        label,
+                        b.list_columns.shows(column),
+                        Action::ToggleListColumn { b: id, column },
+                    ));
+                }
+            }
+            e.push(Entry::Separator);
             for (size, key) in ICON_SIZES {
                 let label = match key {
                     "small" => t!("box.icons_small"),
@@ -751,6 +768,31 @@ mod tests {
         ] {
             assert_eq!(checked_for(&view, &action), Some(Some(true)), "{action:?}");
         }
+    }
+
+    #[test]
+    fn list_columns_appear_in_list_view_only() {
+        let mut b = DeskBox::new("A");
+        let id = b.id;
+        let size = Action::ToggleListColumn {
+            b: id,
+            column: ListColumn::Size,
+        };
+        let date = Action::ToggleListColumn {
+            b: id,
+            column: ListColumn::Modified,
+        };
+        assert_eq!(checked_for(&menu(&b, Page::View, &[]), &size), None);
+        b.view = ViewMode::List;
+        let view = menu(&b, Page::View, &[]);
+        // Par défaut : la taille seule, comme avant.
+        assert_eq!(checked_for(&view, &size), Some(Some(true)));
+        assert_eq!(checked_for(&view, &date), Some(Some(false)));
+        b.list_columns.toggle(ListColumn::Size);
+        b.list_columns.toggle(ListColumn::Modified);
+        let view = menu(&b, Page::View, &[]);
+        assert_eq!(checked_for(&view, &size), Some(Some(false)));
+        assert_eq!(checked_for(&view, &date), Some(Some(true)));
     }
 
     #[test]

@@ -220,6 +220,9 @@ fn host_rect(screens: &[Screen]) -> Rect {
 struct Channels {
     /// Rectangles tracés sur le bureau (« Créer une boîte en dessinant »).
     drawn: Receiver<Rect>,
+    /// Icônes du bureau du système lâchées ailleurs : point et noms d'analyse (la
+    /// Corbeille, Ce PC… ne se déposent pas comme des fichiers).
+    icon_drops: Receiver<(Point, Vec<PathBuf>)>,
     /// Raccourcis des boîtes.
     hotkey: Receiver<BoxId>,
     /// Les écrans ont changé (branchement, résolution, échelle).
@@ -252,6 +255,16 @@ impl Channels {
             }));
             log::info!("création de boîte en dessinant : {watching}");
         }
+        let (drop_tx, icon_drops) = mpsc::channel();
+        let drop_tx = std::sync::Mutex::new(drop_tx);
+        let wake = ctx.clone();
+        let watching = tidy_platform::current().watch_desktop_icon_drop(Box::new(move |at, names| {
+            if let Ok(tx) = drop_tx.lock() {
+                let _ = tx.send((at, names));
+            }
+            wake.request_repaint();
+        }));
+        log::info!("icônes du bureau lâchées sur une boîte : {watching}");
         let (screens_tx, screens) = mpsc::channel();
         let screens_tx = std::sync::Mutex::new(screens_tx);
         let wake = ctx.clone();
@@ -269,6 +282,7 @@ impl Channels {
         let (trashed_tx, trashed) = mpsc::channel();
         Self {
             drawn,
+            icon_drops,
             hotkey,
             screens,
             hotkeys,
@@ -280,8 +294,14 @@ impl Channels {
     }
 }
 
+/// Vérification des icônes rangées sans demande : l'Explorateur remet parfois à l'écran
+/// des icônes masquées (actualisation du bureau, nouvel élément, changement d'écran),
+/// et rien d'autre ne le signalerait avant le prochain rangement.
+const ICON_CHECK: Duration = Duration::from_secs(5);
+
 /// Masque les icônes rangées (Windows) sur un fil à part, une demande à la fois : les
-/// demandes rapprochées n'en font qu'une.
+/// demandes rapprochées n'en font qu'une. Sans demande, vérifie toutes les
+/// [`ICON_CHECK`].
 struct IconSync {
     tx: Sender<()>,
 }
@@ -292,11 +312,19 @@ impl IconSync {
         let spawned = std::thread::Builder::new()
             .name("tidy-icônes-rangées".into())
             .spawn(move || {
-                while rx.recv().is_ok() {
-                    // Regrouper les demandes arrivées entre-temps.
-                    std::thread::sleep(Duration::from_millis(150));
-                    while rx.try_recv().is_ok() {}
-                    crate::icons::log_report(crate::icons::sync(&store, &[]), true);
+                loop {
+                    match rx.recv_timeout(ICON_CHECK) {
+                        Ok(()) => {
+                            // Regrouper les demandes arrivées entre-temps.
+                            std::thread::sleep(Duration::from_millis(150));
+                            while rx.try_recv().is_ok() {}
+                            crate::icons::log_report(crate::icons::sync(&store, &[]), true);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            crate::icons::log_check(crate::icons::check(&store));
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             });
         if let Err(e) = spawned {
@@ -518,6 +546,9 @@ impl Desktop {
     /// Les fichiers du bureau ont changé : relire, puis oublier les icônes hors boîte
     /// dont le fichier n'existe plus (aucune commande ne le fait : c'est au bureau).
     fn desktop_files_changed(&mut self) {
+        // L'Explorateur réorganise parfois ses icônes quand un élément arrive ou part :
+        // remasquer aussitôt celles qui seraient revenues à l'écran.
+        self.icon_sync.request();
         if !self.rescan_desktop() {
             return;
         }
@@ -784,6 +815,9 @@ impl Desktop {
                 changed = true;
             }
         }
+        while let Ok((at, names)) = self.channels.icon_drops.try_recv() {
+            changed |= self.drop_system_items(at, &names);
+        }
         // Raccourci d'une boîte : devant quelques secondes.
         while let Ok(id) = self.channels.hotkey.try_recv() {
             self.raised_until.insert(id, Instant::now() + HOTKEY_RAISE);
@@ -846,6 +880,8 @@ impl Desktop {
         }
         self.screens = screens;
         self.place_windows(false);
+        // L'Explorateur replace ses icônes à l'écran après un changement d'écrans.
+        self.icon_sync.request();
     }
 
     /// Replace les fenêtres des boîtes d'après leurs positions enregistrées. `always` :
@@ -932,6 +968,34 @@ impl Desktop {
     /// raccourci.
     fn is_shown(&self, b: &DeskBox) -> bool {
         !b.hidden || self.raised_until.contains_key(&b.id)
+    }
+
+    /// Icônes du bureau du système lâchées en `at` : les éléments système (Corbeille,
+    /// Ce PC…), qu'une boîte ne reçoit pas comme des fichiers, sont rangés dans la boîte
+    /// visée. Les fichiers, eux, arrivent par le glisser-déposer du système.
+    fn drop_system_items(&mut self, at: Point, names: &[PathBuf]) -> bool {
+        let ids: Vec<String> = names
+            .iter()
+            .filter_map(|n| tidy_core::system_items::from_explorer(&n.to_string_lossy()))
+            .map(|i| i.id.to_owned())
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        let Some(b) = self.box_under(at) else {
+            return false;
+        };
+        let Some(x) = self.state.find_box(b) else {
+            return false;
+        };
+        if x.kind != BoxKind::Normal {
+            return false;
+        }
+        let tab = x.active_tab;
+        log::info!("éléments système lâchés sur une boîte : {ids:?}");
+        ops::assign_to_tab(&mut self.state, &ids, b, tab, None);
+        self.save(true);
+        true
     }
 
     fn box_under(&self, p: Point) -> Option<BoxId> {
@@ -1302,6 +1366,9 @@ impl Desktop {
                 self.edit_box(b, |x| x.sort.group_by_date = !x.sort.group_by_date);
             }
             Action::SetView { b, view } => self.edit_box(b, |x| x.view = view),
+            Action::ToggleListColumn { b, column } => {
+                self.edit_box(b, |x| x.list_columns.toggle(column));
+            }
             Action::AddSystemItem { b, id } => {
                 let Some(x) = self.state.find_box(b) else {
                     return;

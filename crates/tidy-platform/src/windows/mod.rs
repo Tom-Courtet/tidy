@@ -130,6 +130,10 @@ impl DesktopPlatform for WindowsPlatform {
         desktop::watch_drag(on_rect)
     }
 
+    fn watch_desktop_icon_drop(&self, on_drop: crate::IconDropCallback) -> bool {
+        desktop::watch_icon_drop(on_drop)
+    }
+
     fn stop_desktop_watch(&self) {
         desktop::unhook();
     }

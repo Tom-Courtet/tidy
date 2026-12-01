@@ -300,6 +300,7 @@ pub fn draw(
             b: id,
             sections: v.sections,
             view: b.view,
+            columns: b.list_columns,
             look,
             dir,
             single_click: v.single_click,
