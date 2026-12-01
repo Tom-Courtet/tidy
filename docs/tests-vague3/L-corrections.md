@@ -96,3 +96,5 @@ Journaux : `<données>\logs\`.
 - [ ] Redimensionner une boîte en grille par un bord ou un coin : elle grandit et rétrécit d'une colonne ou d'une ligne entière à la fois, sans colonne coupée ; ses cases restent alignées sur le bord. Même chose sur un écran à 125 % ou 150 %.
 - [ ] Boîte en liste : la hauteur va de ligne en ligne, la largeur reste libre.
 - [ ] Boîte avec onglets, portail, barre de titre masquée : les lignes tombent juste aussi.
+- [ ] Même nom sur le bureau public et sur ton Bureau (deux « Demarrer Creo.lnk ») : les deux apparaissent ; glisser celui du bureau dans une boîte le range lui (il quitte le bureau), sans toucher à l'autre, déjà rangé ailleurs.
+- [ ] Ce doublon dans une boîte : son nom s'affiche sans préfixe, son logo est le bon, il s'ouvre ; le remettre sur le bureau le fait réapparaître.

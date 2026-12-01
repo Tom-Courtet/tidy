@@ -21,6 +21,7 @@ use tidy_core::model::{
 };
 use tidy_core::rules::ItemInfo;
 use tidy_core::sort::{DateGroup, date_group_in, sort_items};
+use tidy_core::store::desktop_file_name;
 use tidy_ui::{icons, t, theme};
 
 use super::action::Action;
@@ -119,7 +120,8 @@ impl ItemDir {
             return PathBuf::from(name);
         }
         match &self.public {
-            Some((dir, names)) if names.contains(name) => dir.join(name),
+            // Doublon du bureau public : son nom de fichier, sans le préfixe.
+            Some((dir, names)) if names.contains(name) => dir.join(desktop_file_name(name)),
             _ => self.main.join(name),
         }
     }
@@ -149,7 +151,8 @@ pub fn system_item_info(item: tidy_core::system_items::SystemItem) -> ItemInfo {
 pub fn display_name(name: &str) -> &str {
     match tidy_core::system_items::find(name) {
         Some(item) => tidy_ui::i18n::tr(item.label_key),
-        None => name,
+        // Doublon du bureau public : affiché sous son nom, comme sur le bureau.
+        None => desktop_file_name(name),
     }
 }
 

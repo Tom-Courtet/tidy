@@ -53,7 +53,7 @@ use tidy_core::scan::scan_desktop_located;
 use tidy_core::screen::Screen;
 use tidy_core::settings::ResolutionPolicy;
 use tidy_core::snap::{Edges, SnapContext, snap, snap_resize};
-use tidy_core::store::{desktop_dir, public_desktop_dir};
+use tidy_core::store::{desktop_dir, desktop_file_name, public_desktop_dir, public_twin};
 use tidy_core::{DesktopState, Settings, Store};
 use tidy_platform::finder::{self, SystemFinder};
 use tidy_platform::{FileDragEnd, ResizeStep, SurfaceLevel};
@@ -1257,7 +1257,7 @@ impl Desktop {
                 if let Some(win) = self.windows.get_mut(&b) {
                     win.ui.items.renaming = Some(RenameEdit {
                         old: name.clone(),
-                        text: name,
+                        text: desktop_file_name(&name).to_owned(),
                         focus: true,
                     });
                     self.ctx
@@ -1596,7 +1596,12 @@ impl Desktop {
 
     fn rename(&mut self, b: BoxId, old: &str, new: &str) {
         let Some(dir) = self.dir_of(b) else { return };
-        let target = match ops::validate_new_name(dir.parent_of(old), old, new) {
+        // Doublon du bureau public : son vrai nom de fichier, sans le préfixe.
+        let file = desktop_file_name(old);
+        if new.trim() == file {
+            return;
+        }
+        let target = match ops::validate_new_name(dir.parent_of(old), file, new) {
             Ok(t) => t,
             Err(e) => {
                 let text = match e {
@@ -1783,9 +1788,14 @@ fn split_desktop_items(paths: &[PathBuf], desktop: &[PathBuf]) -> (Vec<String>, 
     let mut outside = 0;
     for path in paths {
         let parent = path.parent().map(resolve);
-        match (parent, path.file_name()) {
-            (Some(p), Some(name)) if desktop.contains(&p) => {
+        let at = parent.and_then(|p| desktop.iter().position(|d| *d == p));
+        match (at, path.file_name()) {
+            (Some(i), Some(name)) => {
                 let name = name.to_string_lossy().into_owned();
+                // Bureau public, même nom sur le bureau de l'utilisateur : le nom à part
+                // du doublon, comme à la lecture du bureau.
+                let twin = i == 1 && desktop[0].join(&name).symlink_metadata().is_ok();
+                let name = if twin { public_twin(&name) } else { name };
                 if !names.contains(&name) {
                     names.push(name);
                 }
@@ -2156,10 +2166,14 @@ mod tests {
         assert_eq!(names, ["a.pdf", "b.png"]);
         assert_eq!(outside, 1);
         // Bureau public : ses éléments sont aussi du bureau.
-        let (names, outside) =
-            split_desktop_items(&[other.join("c.txt")], &[desktop.clone(), other.clone()]);
+        let both = [desktop.clone(), other.clone()];
+        let (names, outside) = split_desktop_items(&[other.join("c.txt")], &both);
         assert_eq!(names, ["c.txt"]);
         assert_eq!(outside, 0);
+        // Même nom sur les deux bureaux : le doublon public a son nom à part.
+        std::fs::write(other.join("a.pdf"), b"x").unwrap();
+        let (names, _) = split_desktop_items(&[other.join("a.pdf")], &both);
+        assert_eq!(names, ["public:a.pdf"]);
         let (names, outside) = split_desktop_items(&[desktop.join("a.pdf")], &[]);
         assert!(names.is_empty());
         assert_eq!(outside, 1);
