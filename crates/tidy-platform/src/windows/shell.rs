@@ -286,7 +286,8 @@ fn link_icon(path: &Path, side: i32) -> Result<IconImage> {
 /// Dossier de travail pour ouvrir `path`, comme un double-clic dans l'Explorateur :
 /// pour un raccourci, celui qu'il désigne, sinon le dossier de sa cible ; pour un
 /// fichier, son dossier. Sans lui, un script (`.bat`) partirait du dossier courant de
-/// Tidy et ne trouverait pas ses fichiers.
+/// Tidy et ne trouverait pas ses fichiers. Jamais un dossier qui n'existe pas : Windows
+/// refuserait alors de lancer le programme.
 pub fn working_dir(path: &Path) -> Option<PathBuf> {
     if is_link(path) {
         match link_dir(path) {
@@ -294,10 +295,10 @@ pub fn working_dir(path: &Path) -> Option<PathBuf> {
             Err(e) => log::debug!("dossier de travail de {} : {e:#}", path.display()),
         }
     }
-    path.parent().map(Path::to_path_buf)
+    path.parent().filter(|d| d.is_dir()).map(Path::to_path_buf)
 }
 
-/// Dossier de travail d'un raccourci : le sien, sinon celui de sa cible.
+/// Dossier de travail d'un raccourci : le sien s'il existe, sinon celui de sa cible.
 fn link_dir(path: &Path) -> Result<PathBuf> {
     com_init();
     let link = load_link(path)?;
@@ -306,8 +307,15 @@ fn link_dir(path: &Path) -> Result<PathBuf> {
     unsafe { link.GetWorkingDirectory(&mut dir)? };
     let dir = from_wide(&dir);
     if !dir.is_empty() {
-        let dir = expand_env(&dir, |var| std::env::var(var).ok());
-        return Ok(PathBuf::from(dir));
+        let dir = PathBuf::from(expand_env(&dir, |var| std::env::var(var).ok()));
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        log::info!(
+            "raccourci {} : dossier « Démarrer dans » introuvable ({})",
+            path.display(),
+            dir.display()
+        );
     }
     let target = link_target(&link)?;
     // SAFETY: élément absolu valide, gardé en vie par `target` pendant l'appel.
@@ -320,6 +328,9 @@ fn link_dir(path: &Path) -> Result<PathBuf> {
         text?
     };
     let parent = Path::new(&text).parent().context("cible sans dossier")?;
+    if !parent.is_dir() {
+        bail!("dossier de la cible introuvable : {}", parent.display());
+    }
     Ok(parent.to_path_buf())
 }
 

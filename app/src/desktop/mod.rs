@@ -1226,7 +1226,9 @@ impl Desktop {
                 for name in names {
                     if let Err(e) = platform.open(&dir.join(&name)) {
                         log::warn!("ouverture de {name} : {e:#}");
-                        self.notice(b, t!("box.open_failed", name = name));
+                        let reason = format!("{e:#}");
+                        let name = items::display_name(&name);
+                        self.notice(b, t!("box.open_failed", name = name, reason = reason));
                     }
                 }
             }

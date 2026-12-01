@@ -166,31 +166,31 @@ impl DesktopPlatform for WindowsPlatform {
                 .spawn()?;
             return Ok(());
         }
-        let verb = wide("open");
         let file = wide(&text);
         // Dossier de travail, comme depuis l'Explorateur (scripts `.bat`).
         let dir = shell::working_dir(path);
         let dir = dir.map(|d| wide(&d.to_string_lossy()));
         let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
         // SAFETY: chaînes terminées par un zéro, vivantes pendant l'appel (dossier :
-        // nul ou `dir`) ; pas de fenêtre parente.
+        // nul ou `dir`) ; pas de fenêtre parente. Verbe nul : l'action par défaut de
+        // l'élément, comme un double-clic dans l'Explorateur.
         let result = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
-                verb.as_ptr(),
+                std::ptr::null(),
                 file.as_ptr(),
                 std::ptr::null(),
                 dir_ptr,
                 SW_SHOWNORMAL,
             )
         };
+        // Raison donnée par Windows (stratégie de sécurité, dossier introuvable…), lue
+        // aussitôt, avant tout autre appel.
+        let reason = std::io::Error::last_os_error();
         // Valeur > 32 : réussite (convention de ShellExecute).
-        if result as isize <= 32 {
-            bail!(
-                "ouverture de {} impossible (code {})",
-                path.display(),
-                result as isize
-            );
+        let code = result as isize;
+        if code <= 32 {
+            bail!("{reason} (code {code})");
         }
         Ok(())
     }

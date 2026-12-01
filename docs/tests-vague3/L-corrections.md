@@ -100,3 +100,5 @@ Journaux : `<données>\logs\`.
 - [ ] Ce doublon dans une boîte : son nom s'affiche sans préfixe, son logo est le bon, il s'ouvre ; le remettre sur le bureau le fait réapparaître.
 - [ ] Raccourci vers un `.bat` (avec et sans « Démarrer dans ») rangé dans une boîte : double-clic, le script tourne comme depuis le bureau (il trouve ses fichiers à côté de lui).
 - [ ] Un `.bat` posé directement sur le bureau, rangé dans une boîte : il s'ouvre et part de son dossier.
+- [ ] Un `.exe` posé sur le bureau puis rangé, et un raccourci vers un programme de `AppData` (Claude…) : double-clic, ils s'ouvrent comme depuis le bureau. Sinon, le message de la boîte donne la raison de Windows (à noter).
+- [ ] Raccourci dont le dossier « Démarrer dans » n'existe plus : il s'ouvre quand même si sa cible existe ; sinon, la raison s'affiche.
