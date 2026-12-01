@@ -248,7 +248,7 @@ pub fn format_size(bytes: u64) -> String {
 
 /// Date de modification courte : l'heure si c'est aujourd'hui, sinon la date.
 pub fn format_modified(modified: Timestamp, tz: &TimeZone, today: jiff::civil::Date) -> String {
-    let zoned = modified.to_zoned(tz.clone());
+    let zoned = modified.to_zoned_datetime(tz.clone());
     let format = if zoned.date() == today {
         "%H:%M"
     } else {
@@ -605,7 +605,7 @@ fn list(
     );
     let icon_size = 20.0;
     let tz = TimeZone::system();
-    let today = Timestamp::now().to_zoned(tz.clone()).date();
+    let today = Timestamp::now().to_zoned_datetime(tz.clone()).date();
     for (i, info) in section.items.iter().enumerate() {
         let row = Rect::from_min_size(area.min + vec2(0.0, i as f32 * ROW_H), vec2(width, ROW_H));
         if !ui.is_rect_visible(row) {
@@ -1089,7 +1089,7 @@ mod tests {
         assert_eq!(kind_label(&bin), "");
         let tz = TimeZone::UTC;
         let ts: Timestamp = "2026-12-01T09:05:00Z".parse().unwrap();
-        let today = ts.to_zoned(tz.clone()).date();
+        let today = ts.to_zoned_datetime(tz.clone()).date();
         assert_eq!(format_modified(ts, &tz, today), "09:05");
         let older: Timestamp = "2026-03-14T09:05:00Z".parse().unwrap();
         let text = format_modified(older, &tz, today);
