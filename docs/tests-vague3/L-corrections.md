@@ -98,3 +98,5 @@ Journaux : `<données>\logs\`.
 - [ ] Boîte avec onglets, portail, barre de titre masquée : les lignes tombent juste aussi.
 - [ ] Même nom sur le bureau public et sur ton Bureau (deux « Demarrer Creo.lnk ») : les deux apparaissent ; glisser celui du bureau dans une boîte le range lui (il quitte le bureau), sans toucher à l'autre, déjà rangé ailleurs.
 - [ ] Ce doublon dans une boîte : son nom s'affiche sans préfixe, son logo est le bon, il s'ouvre ; le remettre sur le bureau le fait réapparaître.
+- [ ] Raccourci vers un `.bat` (avec et sans « Démarrer dans ») rangé dans une boîte : double-clic, le script tourne comme depuis le bureau (il trouve ses fichiers à côté de lui).
+- [ ] Un `.bat` posé directement sur le bureau, rangé dans une boîte : il s'ouvre et part de son dossier.

@@ -16,7 +16,8 @@ use windows::Win32::Foundation::{
     SIZE, WPARAM,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, IBindCtx, IDataObject, IPersistFile, STGM_READ,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IBindCtx, IDataObject, IPersistFile,
+    STGM_READ,
 };
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl,
@@ -26,11 +27,11 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, BHID_SFUIObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_CONTROL_DOWN,
-    CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, GCS_VERBW,
-    IContextMenu, IContextMenu2, IContextMenu3, IShellItemArray, IShellItemImageFactory,
-    IShellLinkW, SHCreateDataObject, SHCreateItemFromIDList, SHCreateItemFromParsingName,
-    SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName, SIIGBF, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, ShellLink,
+    CMIC_MASK_PTINVOKE, CMIC_MASK_SHIFT_DOWN, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+    GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, IShellItem, IShellItemArray,
+    IShellItemImageFactory, IShellLinkW, SHCreateDataObject, SHCreateItemFromIDList,
+    SHCreateItemFromParsingName, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
+    SHParseDisplayName, SIGDN_FILESYSPATH, SIIGBF, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 use windows::core::{BOOL, HRESULT, Interface, PCSTR, PCWSTR, PSTR};
@@ -230,23 +231,39 @@ fn is_link(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
 }
 
+/// Raccourci `.lnk` ouvert en lecture.
+fn load_link(path: &Path) -> Result<IShellLinkW> {
+    let name = wide(&shell_path(&path.to_string_lossy()));
+    // SAFETY: appels COM documentés (lecture d'un raccourci) ; le nom est terminé par
+    // un zéro et vit pendant l'appel.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file: IPersistFile = link.cast()?;
+        file.Load(PCWSTR(name.as_ptr()), STGM_READ)?;
+        Ok(link)
+    }
+}
+
+/// Élément visé par un raccourci.
+fn link_target(link: &IShellLinkW) -> Result<Pidl> {
+    // SAFETY: élément rendu par le raccourci, confié à `Pidl` qui le libère.
+    let target = Pidl(unsafe { link.GetIDList()? });
+    if target.0.is_null() {
+        bail!("raccourci sans cible");
+    }
+    Ok(target)
+}
+
 /// Icône d'un raccourci `.lnk`, lue dans le raccourci : l'icône qu'il désigne, sinon
 /// celle de sa cible. Le Shell rend parfois l'icône générique d'un fichier inconnu
 /// pour un raccourci dont il ne lit pas le contenu (fichier OneDrive libéré de
 /// l'appareil, par exemple) ; ouvrir le raccourci retrouve la bonne.
 fn link_icon(path: &Path, side: i32) -> Result<IconImage> {
-    let name = wide(&shell_path(&path.to_string_lossy()));
+    let link = load_link(path)?;
     let mut location = [0u16; 1024];
     let mut index = 0i32;
-    // SAFETY: appels COM documentés (lecture d'un raccourci) ; le nom est terminé par
-    // un zéro et vit pendant l'appel, le tampon et l'index sont locaux.
-    let link = unsafe {
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        let file: IPersistFile = link.cast()?;
-        file.Load(PCWSTR(name.as_ptr()), STGM_READ)?;
-        link.GetIconLocation(&mut location, &mut index)?;
-        link
-    };
+    // SAFETY: tampon et index locaux.
+    unsafe { link.GetIconLocation(&mut location, &mut index)? };
     let location = from_wide(&location);
     if !location.is_empty() {
         let file = expand_env(&location, |var| std::env::var(var).ok());
@@ -255,11 +272,7 @@ fn link_icon(path: &Path, side: i32) -> Result<IconImage> {
             Err(e) => log::debug!("icône désignée par {} : {e:#}", path.display()),
         }
     }
-    // SAFETY: élément rendu par le raccourci, confié à `Pidl` qui le libère.
-    let target = Pidl(unsafe { link.GetIDList()? });
-    if target.0.is_null() {
-        bail!("raccourci sans cible");
-    }
+    let target = link_target(&link)?;
     // SAFETY: élément absolu valide, gardé en vie par `target` pendant l'appel.
     let factory: IShellItemImageFactory = unsafe { SHCreateItemFromIDList(target.0)? };
     let size = SIZE { cx: side, cy: side };
@@ -267,6 +280,45 @@ fn link_icon(path: &Path, side: i32) -> Result<IconImage> {
     // `Bitmap`, qui le détruit.
     let hbitmap = unsafe { factory.GetImage(size, SIIGBF_ICONONLY)? };
     read_bitmap(&Bitmap(hbitmap.0))
+}
+
+/// Dossier de travail pour ouvrir `path`, comme un double-clic dans l'Explorateur :
+/// pour un raccourci, celui qu'il désigne, sinon le dossier de sa cible ; pour un
+/// fichier, son dossier. Sans lui, un script (`.bat`) partirait du dossier courant de
+/// Tidy et ne trouverait pas ses fichiers.
+pub fn working_dir(path: &Path) -> Option<PathBuf> {
+    if is_link(path) {
+        match link_dir(path) {
+            Ok(dir) => return Some(dir),
+            Err(e) => log::debug!("dossier de travail de {} : {e:#}", path.display()),
+        }
+    }
+    path.parent().map(Path::to_path_buf)
+}
+
+/// Dossier de travail d'un raccourci : le sien, sinon celui de sa cible.
+fn link_dir(path: &Path) -> Result<PathBuf> {
+    com_init();
+    let link = load_link(path)?;
+    let mut dir = [0u16; 1024];
+    // SAFETY: tampon local.
+    unsafe { link.GetWorkingDirectory(&mut dir)? };
+    let dir = from_wide(&dir);
+    if !dir.is_empty() {
+        return Ok(PathBuf::from(expand_env(&dir, |var| std::env::var(var).ok())));
+    }
+    let target = link_target(&link)?;
+    // SAFETY: élément absolu valide, gardé en vie par `target` pendant l'appel.
+    let item: IShellItem = unsafe { SHCreateItemFromIDList(target.0)? };
+    // SAFETY: chaîne allouée par le Shell, copiée puis libérée une fois.
+    let text = unsafe {
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let text = raw.to_string();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        text?
+    };
+    let parent = Path::new(&text).parent().context("cible sans dossier")?;
+    Ok(parent.to_path_buf())
 }
 
 /// Icône rendue par le système, détruite à la fin.
