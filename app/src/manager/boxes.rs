@@ -234,6 +234,22 @@ fn box_card(m: &mut Manager, ui: &mut egui::Ui, id: BoxId) {
                 if widgets::icon_button(ui, icons::DELETE, t!("boxes_page.delete")).clicked() {
                     m.confirm = Some(Confirm::DeleteBox(id));
                 }
+                // Boîte cachée, sans avoir à déplier la carte.
+                ui.add_space(6.0);
+                let mut hidden = b.hidden;
+                let hidden_tip = format!(
+                    "{}\n{}",
+                    t!("system_items.hidden_box"),
+                    t!("system_items.hidden_box_hint")
+                );
+                if widgets::toggle(ui, &mut hidden)
+                    .on_hover_text(hidden_tip.as_str())
+                    .changed()
+                {
+                    m.edit_box(id, |x| x.hidden = hidden);
+                }
+                ui.label(widgets::dim(icons::EYE_OFF))
+                    .on_hover_text(hidden_tip.as_str());
             });
         });
         ui.add(egui::Label::new(widgets::dim(summary(&b))).truncate());
@@ -362,14 +378,6 @@ fn details(m: &mut Manager, ui: &mut egui::Ui, b: &DeskBox) {
         t!("box_extra.menu_freeze"),
         Some(t!("box_extra.frozen_tooltip")),
         |ui| widgets::toggle(ui, &mut edited.frozen),
-    );
-    widgets::row_separator(ui);
-    widgets::setting_row(
-        ui,
-        icons::EYE_OFF,
-        t!("system_items.hidden_box"),
-        Some(t!("system_items.hidden_box_hint")),
-        |ui| widgets::toggle(ui, &mut edited.hidden),
     );
     widgets::row_separator(ui);
 
