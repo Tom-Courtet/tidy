@@ -123,4 +123,5 @@ Journaux : `<données>\logs\`.
 - [ ] VPN branché : double-clic sur des raccourcis d'une boîte (applis locales, raccourcis vers un partage réseau, `.bat`) : chacun s'ouvre, et les boîtes restent réactives pendant que Windows lance l'appli.
 - [ ] L'appli ouverte passe devant les autres fenêtres.
 - [ ] Si une ouverture traîne : ligne « Windows a mis … ms » dans le journal du bureau ; la joindre avec le nom du raccourci.
+- [ ] Raccourci dont le « Démarrer dans » est un lecteur ou partage réseau (`H:\`, `%HOMEDRIVE%%HOMEPATH%`, `\\serveur\…`), VPN branché puis débranché : il s'ouvre dans les deux cas ; journal : éventuellement « … dossier de travail refusée … nouvel essai sans ».
 - [ ] Raccourci cassé (cible supprimée) : message « ouverture impossible » sur la boîte.

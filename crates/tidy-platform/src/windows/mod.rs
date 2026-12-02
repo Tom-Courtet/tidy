@@ -31,13 +31,15 @@ mod window;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use raw_window_handle::HasWindowHandle;
 use tidy_core::geometry::{Point, Rect};
 use tidy_core::screen::Screen;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
-use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
     SW_SHOWNORMAL, SetForegroundWindow,
@@ -167,31 +169,24 @@ impl DesktopPlatform for WindowsPlatform {
                 .spawn()?;
             return Ok(());
         }
-        let verb = wide("open");
         let file = wide(&text);
         // Dossier de travail, comme depuis l'Explorateur (scripts `.bat`).
-        let dir = shell::working_dir(path);
-        let dir = dir.map(|d| wide(&d.to_string_lossy()));
-        let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
-        // Le Shell s'appuie sur COM (extensions, raccourcis) : ce fil peut être neuf.
-        icons::com_init();
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            // Attendre la fin du lancement : l'appelant peut être un fil éphémère.
-            fMask: SEE_MASK_NOASYNC,
-            lpVerb: verb.as_ptr(),
-            lpFile: file.as_ptr(),
-            lpDirectory: dir_ptr,
-            nShow: SW_SHOWNORMAL,
-            ..Default::default()
-        };
+        let dir = shell::working_dir(path).map(|d| wide(&d.to_string_lossy()));
         let started = std::time::Instant::now();
-        // SAFETY: l'appli lancée peut passer au premier plan (Tidy a reçu le clic) ;
-        // simple autorisation, sans pointeur.
-        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        // SAFETY: structure initialisée ci-dessus ; ses chaînes, terminées par un zéro,
-        // vivent jusqu'à la fin de l'appel (dossier : nul ou `dir`).
-        let ok = unsafe { ShellExecuteExW(&mut info) } != 0;
+        // Premier essai sans message d'erreur de Windows : il y en a un second.
+        let mut result = shell_execute(&file, dir.as_deref(), dir.is_some());
+        // Refus avec ce dossier (lecteur ou partage réseau injoignable, VPN,
+        // variable d'environnement inconnue de Tidy) : nouvel essai sans, comme
+        // l'Explorateur qui lance quand même le raccourci.
+        if let Err(e) = &result
+            && dir.is_some()
+        {
+            log::info!(
+                "ouverture de {} avec son dossier de travail refusée ({e}) : nouvel essai sans",
+                path.display()
+            );
+            result = shell_execute(&file, None, false);
+        }
         let took = started.elapsed();
         if took >= std::time::Duration::from_secs(2) {
             log::warn!(
@@ -200,14 +195,7 @@ impl DesktopPlatform for WindowsPlatform {
                 took.as_millis()
             );
         }
-        if !ok {
-            bail!(
-                "ouverture de {} impossible ({})",
-                path.display(),
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(())
+        result.map_err(|e| anyhow::anyhow!("ouverture de {} impossible ({e})", path.display()))
     }
 
     fn reveal(&self, path: &Path) -> Result<()> {
@@ -293,6 +281,35 @@ impl DesktopPlatform for WindowsPlatform {
 
     fn system_activity(&self) -> crate::SystemActivity {
         wallpaper::activity()
+    }
+}
+
+/// `ShellExecuteExW` (verbe « ouvrir ») sur `file`, dans le dossier `dir` s'il est
+/// donné (chaînes UTF-16 terminées par un zéro). Attend la fin du lancement. `quiet` :
+/// sans message d'erreur de Windows (un autre essai suit).
+fn shell_execute(file: &[u16], dir: Option<&[u16]>, quiet: bool) -> std::io::Result<()> {
+    // Le Shell s'appuie sur COM (extensions, raccourcis) : ce fil peut être neuf.
+    icons::com_init();
+    let verb = wide("open");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        // Attendre la fin du lancement : l'appelant peut être un fil éphémère.
+        fMask: SEE_MASK_NOASYNC | if quiet { SEE_MASK_FLAG_NO_UI } else { 0 },
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpDirectory: dir.map_or(std::ptr::null(), <[u16]>::as_ptr),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    // SAFETY: l'appli lancée peut passer au premier plan (Tidy a reçu le clic) ;
+    // simple autorisation, sans pointeur.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    // SAFETY: structure initialisée ci-dessus ; ses chaînes, terminées par un zéro,
+    // vivent jusqu'à la fin de l'appel.
+    if unsafe { ShellExecuteExW(&mut info) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
