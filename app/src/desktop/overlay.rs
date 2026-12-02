@@ -373,7 +373,12 @@ impl Overlay {
                 geometry::Rect::new(pos.x, pos.y, size.x, size.y),
                 tidy_platform::SurfaceLevel::DesktopIcons,
             );
-            ctx.request_repaint();
+            // Pas encore trouvé : nouvel essai un peu plus tard, jamais à chaque image.
+            if self.pill_placed {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
         }
     }
 

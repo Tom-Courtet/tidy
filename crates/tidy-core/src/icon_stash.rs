@@ -12,8 +12,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::Point;
@@ -134,17 +135,46 @@ pub struct SyncReport {
     pub stuck: Vec<PathBuf>,
 }
 
+/// Attente maximale du verrou du journal : au-delà, l'autre processus est sans doute
+/// bloqué sur l'Explorateur ; mieux vaut renoncer à cette synchronisation (la suivante
+/// rattrapera) que figer le fil qui attend.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+/// Intervalle entre deux essais de prise du verrou.
+const LOCK_STEP: Duration = Duration::from_millis(50);
+
 /// Verrou entre processus : l'agent et le bureau synchronisent chacun de leur côté ;
 /// sans lui, l'un pourrait réécrire le journal sans les positions notées par l'autre.
+/// Jamais d'attente sans fin : erreur après [`LOCK_WAIT`].
 fn lock(store: &Store) -> Result<std::fs::File> {
+    lock_within(store, LOCK_WAIT)
+}
+
+/// [`lock`], en attendant au plus `wait`.
+fn lock_within(store: &Store, wait: Duration) -> Result<std::fs::File> {
     let path = store.path_of::<IconStash>().with_extension("lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)?;
-    file.lock()?;
-    Ok(file)
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(LOCK_STEP);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!(
+                    "journal des icônes occupé par un autre processus depuis plus de {} ms",
+                    wait.as_millis()
+                );
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("verrou de {}", path.display()));
+            }
+        }
+    }
 }
 
 /// Icônes de `wanted` encore à l'écran.
@@ -651,6 +681,22 @@ mod tests {
         restore_all(&store, &fake).unwrap();
         assert_eq!(fake.pos(r"C:\Bureau\notee.pdf"), IconPos { x: 0, y: 200 });
         assert_eq!(rescue_offscreen(&store, &fake).unwrap(), 0);
+    }
+
+    /// Verrou tenu ailleurs : erreur au bout de l'échéance, sans attente sans fin ;
+    /// libéré, il se reprend.
+    #[test]
+    fn a_held_lock_times_out() {
+        let (_dir, store) = store();
+        let held = lock(&store).unwrap();
+        let started = Instant::now();
+        let err = lock_within(&store, Duration::from_millis(200)).unwrap_err();
+        assert!(err.to_string().contains("occupé"), "{err:#}");
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        drop(held);
+        assert!(lock_within(&store, Duration::from_millis(200)).is_ok());
     }
 
     #[test]
