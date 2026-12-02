@@ -108,6 +108,7 @@ new_box = "Nouvelle boîte"
 menu_new_box = "Nouvelle boîte"
 menu_delete_box = "Supprimer la boîte"
 menu_create_box = "Créer une boîte (Tidy)"
+menu_open_tidy = "Ouvrir Tidy"
 hidden_notice = "Bureau masqué : double-clic pour le retrouver."
 
 [category]

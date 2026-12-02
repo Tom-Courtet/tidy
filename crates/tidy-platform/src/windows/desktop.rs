@@ -325,16 +325,46 @@ fn on_drag_press(on_desktop: bool, start: POINT) {
         on_icon: false,
     });
     std::thread::spawn(move || {
+        // D'abord la position : y a-t-il une icône sous l'appui ? Ne dépend pas de la
+        // vitesse de l'Explorateur.
+        let hit = icon_under(start);
         std::thread::sleep(PRESS_DELAY);
         let count = selected_count();
         let mut press = PRESS.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(p) = press.as_mut()
             && p.id == id
         {
-            p.on_empty = Some(count == Some(0));
-            p.on_icon = count.is_some_and(|n| n > 0);
+            match hit {
+                Some(on_icon) => {
+                    p.on_icon = on_icon;
+                    p.on_empty = Some(!on_icon);
+                }
+                // Position illisible : d'après la sélection, comme avant.
+                None => {
+                    p.on_empty = Some(count == Some(0));
+                    p.on_icon = count.is_some_and(|n| n > 0);
+                }
+            }
         }
     });
+}
+
+/// Une icône du bureau est-elle sous ce point de l'écran (pixels physiques) ? `None` :
+/// impossible à dire (icônes masquées, Explorateur injoignable).
+fn icon_under(p: POINT) -> Option<bool> {
+    let view = folder_view();
+    // SAFETY: lecture de l'état d'une fenêtre (nulle : faux).
+    if view.is_null() || unsafe { IsWindowVisible(view) } == 0 {
+        return None;
+    }
+    let mut client = p;
+    // SAFETY: fenêtre de l'Explorateur (au pire, l'appel échoue) ; sortie locale.
+    if unsafe { ScreenToClient(view, &mut client) } == 0 {
+        return None;
+    }
+    super::icons::icon_at(client.x, client.y)
+        .inspect_err(|e| log::debug!("icône sous l'appui : {e:#}"))
+        .ok()
 }
 
 /// Relâchement : rectangle signalé si l'appui était sur le vide et assez loin ; icônes
@@ -388,13 +418,15 @@ fn on_icon_release(start: POINT, end: POINT) {
         let names = match super::icons::selected() {
             Ok(names) => names,
             Err(e) => {
-                log::debug!("icônes glissées depuis le bureau : {e:#}");
+                log::info!("icônes glissées depuis le bureau : sélection illisible ({e:#})");
                 return;
             }
         };
         if names.is_empty() {
+            log::info!("icônes glissées depuis le bureau : aucune sélectionnée au lâcher");
             return;
         }
+        log::info!("icônes glissées depuis le bureau : {names:?}");
         let at = screens::to_points(end);
         if let Some(callback) = ON_ICON_DROP.get() {
             callback(at, names);

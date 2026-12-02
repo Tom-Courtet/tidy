@@ -95,7 +95,7 @@ impl DesktopPlatform for MacPlatform {
         window::raise(title, raised);
     }
 
-    fn set_desktop_menu(&self, _label: Option<&str>) -> Result<()> {
+    fn set_desktop_menu(&self, _create_box: Option<&str>, _open: Option<&str>) -> Result<()> {
         // Le menu du bureau du Finder ne s'étend que par une extension Finder signée :
         // hors de portée pour l'instant.
         Ok(())

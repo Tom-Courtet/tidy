@@ -24,6 +24,8 @@ use crate::LoginState;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Tidy";
 const MENU: &str = r"Software\Classes\DesktopBackground\Shell\TidyCreateBox";
+/// Entrée « Ouvrir Tidy » du menu du bureau.
+const MENU_OPEN: &str = r"Software\Classes\DesktopBackground\Shell\TidyOpen";
 
 /// Clé ouverte (ou créée), fermée à la fin de `f`.
 fn with_key<T>(path: &str, access: u32, create: bool, f: impl FnOnce(HKEY) -> T) -> Result<T> {
@@ -156,22 +158,36 @@ pub(super) fn icon_location(exe: &Path) -> String {
     }
 }
 
-pub fn set_desktop_menu(label: Option<&str>) -> Result<()> {
-    match label {
-        Some(label) => set_desktop_menu_for(&exe()?, label),
-        None => delete_tree(MENU).context("retrait du menu du bureau"),
+pub fn set_desktop_menu(create_box: Option<&str>, open: Option<&str>) -> Result<()> {
+    if create_box.is_none() && open.is_none() {
+        delete_tree(MENU).context("retrait du menu du bureau")?;
+        return delete_tree(MENU_OPEN).context("retrait du menu du bureau");
     }
+    set_desktop_menu_for(&exe()?, create_box, open)
 }
 
-/// Entrée « Créer une boîte » du menu du bureau, vers l'exécutable `exe`.
-pub fn set_desktop_menu_for(exe: &Path, label: &str) -> Result<()> {
-    set_string(MENU, "MUIVerb", label)?;
-    set_string(MENU, "Icon", &icon_location(exe))?;
-    set_string(
-        &format!(r"{MENU}\command"),
-        "",
-        &format!("\"{}\" --create-box", exe.display()),
-    )
+/// Entrées du menu du bureau, vers l'exécutable `exe` : « Créer une boîte » et
+/// « Ouvrir Tidy » (`None` : entrée retirée).
+pub fn set_desktop_menu_for(
+    exe: &Path,
+    create_box: Option<&str>,
+    open: Option<&str>,
+) -> Result<()> {
+    set_entry(MENU, exe, create_box, "--create-box")?;
+    // Sans argument : si Tidy tourne, il montre sa fenêtre principale ; sinon il
+    // démarre et l'ouvre.
+    set_entry(MENU_OPEN, exe, open, "")
+}
+
+/// Une entrée du menu du bureau : libellé, icône de Tidy, commande `exe args`.
+fn set_entry(key: &str, exe: &Path, label: Option<&str>, args: &str) -> Result<()> {
+    let Some(label) = label else {
+        return delete_tree(key).context("retrait d'une entrée du menu du bureau");
+    };
+    set_string(key, "MUIVerb", label)?;
+    set_string(key, "Icon", &icon_location(exe))?;
+    let command = format!("\"{}\" {args}", exe.display());
+    set_string(&format!(r"{key}\command"), "", command.trim_end())
 }
 
 pub fn login_state() -> LoginState {

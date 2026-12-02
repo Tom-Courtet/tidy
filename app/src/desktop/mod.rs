@@ -1047,6 +1047,7 @@ impl Desktop {
             return false;
         }
         let Some(b) = self.box_under(at) else {
+            log::info!("éléments système lâchés hors des boîtes ({at:?}) : {ids:?}");
             return false;
         };
         let Some(x) = self.state.find_box(b) else {

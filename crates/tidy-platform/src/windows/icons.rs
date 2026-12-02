@@ -153,6 +153,25 @@ fn list(view: &IFolderView) -> Result<Vec<(Pidl, PathBuf, IconPos)>> {
         .collect()
 }
 
+/// Une icône du bureau occupe-t-elle ce point (coordonnées de la liste des icônes) ?
+/// Calculé d'après la position et l'espacement des icônes, sans attendre que
+/// l'Explorateur ait traité le clic (sa sélection peut arriver tard).
+pub(super) fn icon_at(x: i32, y: i32) -> Result<bool> {
+    let view = folder_view()?;
+    let mut spacing = POINT::default();
+    // SAFETY: sortie locale ; méthode de la vue obtenue ci-dessus.
+    unsafe { view.GetSpacing(&mut spacing)? };
+    let (w, h) = (spacing.x.max(1), spacing.y.max(1));
+    for pidl in pidls(&view, SVGIO_ALLVIEW)? {
+        // SAFETY: élément de cette vue, gardé en vie par `pidl` pendant l'appel.
+        let pos = unsafe { view.GetItemPosition(pidl.0)? };
+        if (pos.x..pos.x + w).contains(&x) && (pos.y..pos.y + h).contains(&y) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Chemins complets (noms d'analyse) des icônes sélectionnées sur le bureau.
 pub(super) fn selected() -> Result<Vec<PathBuf>> {
     let view = folder_view()?;

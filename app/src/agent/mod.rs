@@ -236,15 +236,17 @@ impl App {
 
     /// Entrée « Créer une boîte » du menu contextuel du bureau (Windows).
     fn install_desktop_menu(&self) {
-        let label =
+        let create =
             (self.settings.desktop_mode != DesktopMode::Off).then(|| t!("desktop.menu_create_box"));
+        // « Ouvrir Tidy » : toujours, même boîtes désactivées.
+        let open = Some(t!("desktop.menu_open_tidy"));
         // Vers la copie installée si elle existe (lot K), même si cet agent a été lancé
         // depuis un exécutable téléchargé.
-        let result = match (label, crate::install::Layout::from_env()) {
-            (Some(label), Some(layout)) if layout.exe.is_file() => {
-                tidy_platform::install::set_desktop_menu_for(&layout.exe, label)
+        let result = match crate::install::Layout::from_env() {
+            Some(layout) if layout.exe.is_file() => {
+                tidy_platform::install::set_desktop_menu_for(&layout.exe, create, open)
             }
-            (label, _) => tidy_platform::current().set_desktop_menu(label),
+            _ => tidy_platform::current().set_desktop_menu(create, open),
         };
         if let Err(e) = result {
             log::warn!("menu du bureau : {e:#}");

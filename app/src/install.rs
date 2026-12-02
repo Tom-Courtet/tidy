@@ -300,10 +300,9 @@ fn register(layout: &Layout, settings: &Settings) -> Result<()> {
     if settings.launch_at_login || platform.login_item() == LoginState::On {
         sys::set_login_for(&layout.exe).context("démarrage avec Windows")?;
     }
-    if settings.desktop_mode != DesktopMode::Off {
-        sys::set_desktop_menu_for(&layout.exe, t!("desktop.menu_create_box"))
-            .context("menu du bureau")?;
-    }
+    let create = (settings.desktop_mode != DesktopMode::Off).then(|| t!("desktop.menu_create_box"));
+    sys::set_desktop_menu_for(&layout.exe, create, Some(t!("desktop.menu_open_tidy")))
+        .context("menu du bureau")?;
     Ok(())
 }
 
@@ -451,7 +450,7 @@ pub fn uninstall(store: &Store) -> UninstallReport {
     }
 
     // 3. Entrées du système (le menu du bureau n'existe que sous Windows).
-    let menu = platform.set_desktop_menu(None);
+    let menu = platform.set_desktop_menu(None, None);
     if cfg!(windows) || menu.is_err() {
         report.check(t!("finish.step_desktop_menu"), menu);
     }

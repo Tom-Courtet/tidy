@@ -132,3 +132,11 @@ Journaux : `<données>\logs\`.
 - [ ] Même chose avec 2 et 3 lignes.
 - [ ] Glisser un élément dans cette boîte : une ligne de dépôt apparaît en dessous pendant le glisser, puis disparaît.
 - [ ] Glisser un fichier depuis l'Explorateur sur la boîte : même chose.
+
+## Menu du bureau et Corbeille
+
+- [ ] Clic droit sur le bureau vide : « Ouvrir Tidy » (Windows 11 : dans « Afficher plus d'options », ou Maj + F10). Tidy lancé : sa fenêtre principale vient devant. Tidy arrêté : il démarre et l'ouvre.
+- [ ] Boîtes désactivées : « Ouvrir Tidy » reste, « Créer une boîte » disparaît.
+- [ ] Désinstaller : les deux entrées disparaissent du menu.
+- [ ] Glisser la Corbeille du bureau sur une boîte, même juste après l'avoir cliquée pour la première fois : elle entre dans la boîte et quitte le bureau. Sinon, joindre les lignes « icônes glissées depuis le bureau » et « éléments système lâchés » du journal.
+- [ ] Tracer un rectangle sur le vide du bureau qui finit sur une boîte : pas de Corbeille ajoutée par erreur ; la proposition « créer une boîte » reste comme avant.

@@ -90,16 +90,20 @@ pub fn create_shortcut(
     }
 }
 
-/// Entrée « Créer une boîte » du menu du bureau, vers l'exécutable `exe` (et non
-/// celui qui tourne).
-pub fn set_desktop_menu_for(exe: &Path, label: &str) -> Result<()> {
+/// Entrées « Créer une boîte » et « Ouvrir Tidy » du menu du bureau (`None` :
+/// retirée), vers l'exécutable `exe` (et non celui qui tourne).
+pub fn set_desktop_menu_for(
+    exe: &Path,
+    create_box: Option<&str>,
+    open: Option<&str>,
+) -> Result<()> {
     #[cfg(windows)]
     {
-        crate::windows::registry::set_desktop_menu_for(exe, label)
+        crate::windows::registry::set_desktop_menu_for(exe, create_box, open)
     }
     #[cfg(not(windows))]
     {
-        let _ = (exe, label);
+        let _ = (exe, create_box, open);
         Ok(())
     }
 }

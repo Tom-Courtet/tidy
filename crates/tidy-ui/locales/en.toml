@@ -106,6 +106,7 @@ new_box = "New box"
 menu_new_box = "New box"
 menu_delete_box = "Delete box"
 menu_create_box = "Create a box (Tidy)"
+menu_open_tidy = "Open Tidy"
 hidden_notice = "Desktop hidden: double-click to bring it back."
 
 [category]

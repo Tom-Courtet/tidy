@@ -129,9 +129,10 @@ pub trait DesktopPlatform: Send + Sync {
     /// messages). `false` si ce n'est pas disponible sur cet OS.
     fn watch_desktop_double_click(&self, on_double_click: Callback) -> bool;
 
-    /// Ajoute (`Some(libellé)`) ou retire (`None`) l'entrée « Créer une boîte » du menu
-    /// contextuel du bureau. Elle lance `tidy --create-box`.
-    fn set_desktop_menu(&self, label: Option<&str>) -> Result<()>;
+    /// Ajoute (`Some(libellé)`) ou retire (`None`) les entrées du menu contextuel du
+    /// bureau : « Créer une boîte » (`tidy --create-box`) et « Ouvrir Tidy » (`tidy`,
+    /// qui montre la fenêtre principale).
+    fn set_desktop_menu(&self, create_box: Option<&str>, open: Option<&str>) -> Result<()>;
 
     /// Positions des icônes du bureau du système, pour masquer les icônes rangées en
     /// les déplaçant hors de l'écran (Windows). `None` si ce n'est pas possible ici.

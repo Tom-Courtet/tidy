@@ -50,7 +50,7 @@ impl DesktopPlatform for OtherPlatform {
         false
     }
 
-    fn set_desktop_menu(&self, _: Option<&str>) -> Result<()> {
+    fn set_desktop_menu(&self, _: Option<&str>, _: Option<&str>) -> Result<()> {
         Ok(())
     }
 
