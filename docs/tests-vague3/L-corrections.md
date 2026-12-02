@@ -106,3 +106,11 @@ Journaux : `<données>\logs\`.
 - [ ] Mettre un dossier d'une boîte à la corbeille (touche Suppr ou menu de Tidy) : il quitte la boîte et **ne réapparaît pas** sur le bureau de Windows ; il est dans la Corbeille.
 - [ ] Même chose avec « Supprimer » du menu clic droit de Windows dans la boîte.
 - [ ] Restaurer ce dossier depuis la Corbeille : il revient sur le bureau (ou dans sa boîte s'il y était encore noté).
+
+## Lenteurs et blocages
+
+- [ ] Avec une dizaine de boîtes et quelques widgets : survoler, enrouler, déplacer les boîtes reste fluide ; aucun gel de plusieurs secondes.
+- [ ] Glisser une boîte d'un bout à l'autre de l'écran : elle suit la souris sans à-coups.
+- [ ] Bureau avec beaucoup d'icônes : le bureau de Windows ne rame pas toutes les 5 secondes (clic droit, sélection au rectangle).
+- [ ] Journal : pas de ligne « l'Explorateur a mis … ms à répondre » ; s'il y en a, la joindre.
+- [ ] Mesure (si ça rame encore) : dans une invite de commandes, `set TIDY_FRAME_STATS=1`, puis lancer `tidy.exe` depuis cette invite ; joindre les lignes « images : … par seconde » du journal. Puis même chose avec `set TIDY_VSYNC=1` en plus, pour comparer.

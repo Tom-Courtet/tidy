@@ -128,6 +128,16 @@ pub fn run(store: Store) -> Result<()> {
             .with_taskbar(false)
             .with_position([host.x, host.y])
             .with_inner_size([host.width, host.height]),
+        // Sans synchronisation verticale : chaque boîte et chaque widget est une fenêtre,
+        // toutes redessinées à chaque image ; avec elle, chaque fenêtre attendrait son
+        // propre rafraîchissement de l'écran, et une image coûterait autant d'attentes
+        // que de fenêtres (10 fenêtres : 6 images par seconde au lieu de 60). Le
+        // compositeur du système évite de toute façon les déchirures. `TIDY_VSYNC=1` la
+        // rétablit (essais).
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: std::env::var_os("TIDY_VSYNC").is_some(),
+            ..Default::default()
+        },
         persist_window: false,
         event_loop_builder: Some(Box::new(|builder| {
             #[cfg(target_os = "macos")]
@@ -1931,12 +1941,40 @@ fn box_builder(win: &BoxWindow, frozen: bool) -> ViewportBuilder {
         .with_min_inner_size(min)
 }
 
+/// Mesure (`TIDY_FRAME_STATS=1`) : redessine sans arrêt et note dans le journal le
+/// nombre d'images par seconde et l'image la plus lente, toutes les 2 secondes.
+fn frame_stats(ctx: &egui::Context) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static STATS: std::sync::Mutex<Option<(Instant, Instant, u32, Duration)>> =
+        std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| std::env::var_os("TIDY_FRAME_STATS").is_some()) {
+        return;
+    }
+    let now = Instant::now();
+    let mut stats = STATS.lock().unwrap_or_else(|p| p.into_inner());
+    let (start, last, frames, slowest) = stats.get_or_insert((now, now, 0, Duration::ZERO));
+    *slowest = (*slowest).max(now - *last);
+    *last = now;
+    *frames += 1;
+    let elapsed = now - *start;
+    if elapsed >= Duration::from_secs(2) {
+        log::info!(
+            "images : {:.1} par seconde, la plus lente {} ms",
+            f64::from(*frames) / elapsed.as_secs_f64(),
+            slowest.as_millis()
+        );
+        *stats = Some((now, now, 0, Duration::ZERO));
+    }
+    ctx.request_repaint();
+}
+
 impl eframe::App for Desktop {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0, 0.0, 0.0, 0.0]
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        frame_stats(ctx);
         if self.handle_events() {
             // Les nouvelles fenêtres n'existent qu'après un passage dans `ui`, même si
             // tout est caché derrière des applis.

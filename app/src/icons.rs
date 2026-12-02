@@ -119,6 +119,10 @@ impl DesktopIcons for Named {
     fn spot_at(&self, at: Point, index: usize) -> Option<IconPos> {
         self.inner.spot_at(at, index)
     }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
 }
 
 /// Chemins des éléments rangés dans une boîte (bureau de l'utilisateur ou bureau
@@ -143,6 +147,10 @@ fn item_path(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Au-delà, une synchronisation est notée comme lente dans le journal (l'Explorateur
+/// répond lentement : le bureau rame pendant ce temps).
+const SLOW_SYNC: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Masque les icônes rangées et rend les autres. `None` : pas disponible sur cet OS.
 pub fn sync(store: &Store, extra: &[PathBuf]) -> Option<Result<SyncReport>> {
     sync_with(store, extra, true)
@@ -160,7 +168,16 @@ fn sync_with(store: &Store, extra: &[PathBuf], verbose: bool) -> Option<Result<S
         Vec::new()
     };
     boxed.extend_from_slice(extra);
+    let started = std::time::Instant::now();
     let report = icon_stash::sync(store, &icons, &boxed);
+    let took = started.elapsed();
+    if took >= SLOW_SYNC {
+        log::warn!(
+            "icônes rangées : l'Explorateur a mis {} ms à répondre ({} icônes sur le bureau)",
+            took.as_millis(),
+            report.as_ref().map_or(0, |r| r.on_desktop)
+        );
+    }
     // Élément système rangé que l'Explorateur ne montre pas sous un nom connu : noter
     // ceux qu'il montre, pour comprendre.
     let system_missing = matches!(&report, Ok(r) if has_system(&r.not_found));

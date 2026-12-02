@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use tidy_core::geometry::Point;
 use tidy_core::icon_stash::{DesktopIcons, IconPos};
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{POINT, S_OK};
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     IServiceProvider,
@@ -24,9 +24,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::UI::Shell::{
-    CSIDL_DESKTOP, FWF_AUTOARRANGE, FWF_SNAPTOGRID, IFolderView, IFolderView2, IShellBrowser,
-    IShellFolder, IShellWindows, SHGDN_FORPARSING, SID_STopLevelBrowser, SVGIO_ALLVIEW,
-    SVSI_POSITIONITEM, SVSI_SELECT, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows, StrRetToStrW,
+    _SVGIO, CSIDL_DESKTOP, FWF_AUTOARRANGE, FWF_SNAPTOGRID, IEnumIDList, IFolderView, IFolderView2,
+    IShellBrowser, IShellFolder, IShellWindows, SHGDN_FORPARSING, SHGetDesktopFolder,
+    SID_STopLevelBrowser, SVGIO_ALLVIEW, SVGIO_SELECTION, SVSI_POSITIONITEM, SWC_DESKTOP,
+    SWFO_NEEDDISPATCH, ShellWindows, StrRetToStrW,
 };
 use windows::core::{Interface, PWSTR};
 
@@ -88,37 +89,78 @@ fn parsing_name(folder: &IShellFolder, pidl: &Pidl) -> Result<String> {
     }
 }
 
-/// Toutes les icônes : (élément, chemin, position).
-fn list(view: &IFolderView) -> Result<Vec<(Pidl, PathBuf, IconPos)>> {
-    // SAFETY: méthodes de la vue obtenue ci-dessus ; chaque élément rendu est confié à
-    // un `Pidl` qui le libère.
+/// Éléments de la vue (`which` : tous ou la sélection), lus par paquets : un
+/// aller-retour vers l'Explorateur par paquet, pas un par élément. Chaque appel occupe
+/// le fil du bureau de l'Explorateur : moins il y en a, moins le bureau rame.
+fn pidls(view: &IFolderView, which: _SVGIO) -> Result<Vec<Pidl>> {
+    // SAFETY: énumérateur de la vue obtenue par `folder_view` ; chaque élément rendu par
+    // `Next` est alloué pour nous et confié à un `Pidl` qui le libère.
     unsafe {
-        let folder: IShellFolder = view.GetFolder()?;
-        let count = view.ItemCount(SVGIO_ALLVIEW)?;
-        let mut out = Vec::with_capacity(count.max(0) as usize);
-        for i in 0..count {
-            let pidl = Pidl(view.Item(i)?);
-            let pos = view.GetItemPosition(pidl.0)?;
-            let path = parsing_name(&folder, &pidl)?;
-            out.push((pidl, PathBuf::from(path), IconPos { x: pos.x, y: pos.y }));
+        let list: IEnumIDList = view.Items(which)?;
+        let mut out = Vec::new();
+        loop {
+            let mut batch = [std::ptr::null_mut(); 128];
+            let mut fetched = 0u32;
+            let hr = list.Next(&mut batch, Some(&mut fetched));
+            let fetched = (fetched as usize).min(batch.len());
+            out.extend(batch[..fetched].iter().map(|p| Pidl(*p)));
+            hr.ok()?;
+            // S_FALSE (moins que demandé) : fin de la liste.
+            if hr != S_OK || fetched == 0 {
+                break;
+            }
         }
         Ok(out)
     }
 }
 
+/// Chemins complets des éléments `pidls` : demandés au dossier du bureau **de ce
+/// processus** (même espace de noms, sans passer par l'Explorateur), sinon à celui de
+/// la vue.
+fn paths(view: &IFolderView, pidls: &[Pidl]) -> Result<Vec<PathBuf>> {
+    // SAFETY: appels COM sans pointeur à respecter ; COM est initialisé par
+    // `folder_view`.
+    let local = unsafe { SHGetDesktopFolder() }.ok();
+    let mut remote: Option<IShellFolder> = None;
+    pidls
+        .iter()
+        .map(|pidl| {
+            if let Some(name) = local.as_ref().and_then(|f| parsing_name(f, pidl).ok()) {
+                return Ok(PathBuf::from(name));
+            }
+            if remote.is_none() {
+                // SAFETY: méthode de la vue obtenue par `folder_view`.
+                remote = Some(unsafe { view.GetFolder()? });
+            }
+            let folder = remote.as_ref().context("dossier de la vue")?;
+            parsing_name(folder, pidl).map(PathBuf::from)
+        })
+        .collect()
+}
+
+/// Toutes les icônes : (élément, chemin, position).
+fn list(view: &IFolderView) -> Result<Vec<(Pidl, PathBuf, IconPos)>> {
+    let pidls = pidls(view, SVGIO_ALLVIEW)?;
+    let paths = paths(view, &pidls)?;
+    pidls
+        .into_iter()
+        .zip(paths)
+        .map(|(pidl, path)| {
+            // SAFETY: élément de cette vue, gardé en vie par `pidl` pendant l'appel.
+            let pos = unsafe { view.GetItemPosition(pidl.0)? };
+            Ok((pidl, path, IconPos { x: pos.x, y: pos.y }))
+        })
+        .collect()
+}
+
 /// Chemins complets (noms d'analyse) des icônes sélectionnées sur le bureau.
 pub(super) fn selected() -> Result<Vec<PathBuf>> {
     let view = folder_view()?;
-    let state_view: IFolderView2 = view.cast()?;
-    let mut out = Vec::new();
-    for (pidl, path, _) in list(&view)? {
-        // SAFETY: élément de cette vue, gardé en vie par `pidl` pendant l'appel.
-        let state = unsafe { state_view.GetSelectionState(pidl.0) }.unwrap_or(0);
-        if state & SVSI_SELECT.0 as u32 != 0 {
-            out.push(path);
-        }
-    }
-    Ok(out)
+    // Rien de sélectionné : certaines versions de Windows répondent par une erreur.
+    let Ok(pidls) = pidls(&view, SVGIO_SELECTION) else {
+        return Ok(Vec::new());
+    };
+    paths(&view, &pidls)
 }
 
 fn same(a: &std::path::Path, b: &std::path::Path) -> bool {

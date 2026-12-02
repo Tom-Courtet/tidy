@@ -18,7 +18,7 @@ sh tools/bundle_macos.sh                      # dist/Tidy.app (release)
 CI : `.github/workflows/build.yml` (tests Windows et macOS, artefact `tidy.exe`). Le propriétaire teste l'exe sur son PC : chaque vague fournit une liste de tests manuels Windows.
 
 Essais sans toucher aux vraies données : `TIDY_DATA_DIR=$(mktemp -d) target/debug/tidy`.
-Niveau des journaux : `TIDY_LOG=debug`. Journaux : `<données>/logs/`.
+Niveau des journaux : `TIDY_LOG=debug`. Images par seconde du bureau dans le journal : `TIDY_FRAME_STATS=1` (`TIDY_VSYNC=1` rétablit la synchronisation verticale, coupée par défaut). Journaux : `<données>/logs/`.
 
 **Ne jamais** masquer les icônes du vrai Finder (mode géré), ni toucher au vrai `~/Desktop`, sans l'accord explicite du propriétaire. En cas de doute : `target/debug/tidy --restore-finder`.
 
