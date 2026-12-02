@@ -1,38 +1,70 @@
 //! Fenêtres posées sur le bureau, sous Windows.
 //!
 //! Une boîte doit rester **sous toutes les applis** et **survivre à Win+D** (« Afficher
-//! le bureau »), comme les boîtes de l'original. Deux réglages, cumulés :
+//! le bureau »), comme les boîtes de l'original. Par défaut, sans propriétaire :
 //!
-//! 1. **Propriétaire `Progman`** (la fenêtre du bureau) : une fenêtre possédée reste
-//!    toujours au-dessus de son propriétaire, et « Afficher le bureau » ne masque pas
-//!    les fenêtres possédées par le bureau.
-//! 2. **Toujours en bas de la pile** : une sous-classe de la fenêtre remplace tout
-//!    changement d'ordre (clic, activation) par `HWND_BOTTOM`. Avec le propriétaire, la
-//!    fenêtre se retrouve juste au-dessus du bureau.
+//! 1. **Toujours en bas de la pile** : une sous-classe de la fenêtre remplace tout
+//!    changement d'ordre (clic, activation) par `HWND_BOTTOM`.
+//! 2. **Juste au-dessus du bureau quand il est au premier plan** : un crochet
+//!    d'événements (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`, sur le fil de
+//!    l'interface) suit la fenêtre au premier plan. Quand c'est le bureau de
+//!    l'Explorateur (`WorkerW` ou `Progman`, après Win+D ou un clic sur le fond), les
+//!    boîtes passent juste au-dessus de lui (état [`OVER_DESKTOP`], la sous-classe les
+//!    y maintient) ; dès qu'une autre appli passe au premier plan, elles retournent tout
+//!    en bas.
 //!
 //! Plus `WS_EX_TOOLWINDOW` : ni barre des tâches, ni Alt+Tab.
 //!
-//! Variante d'essai : `TIDY_WIN_DESKTOP=bottom` n'applique que le point 2 (sans
-//! propriétaire), pour comparer sur une machine où le point 1 poserait problème.
+//! Pourquoi pas de propriétaire `Progman` (l'ancien réglage) : une relation
+//! propriétaire entre deux processus **attache leurs files d'entrée**. Si l'Explorateur
+//! ou Tidy traîne, les clics de l'autre restent coincés : souris qui bouge, aucun clic
+//! qui passe, même sur la barre des tâches. L'ancien réglage reste disponible pour
+//! comparer : `TIDY_WIN_DESKTOP=owner` (une fenêtre possédée par le bureau reste
+//! au-dessus de lui et « Afficher le bureau » ne la masque pas ; le crochet n'est alors
+//! pas installé).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tidy_core::geometry::Rect;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW,
-    GetWindowTextW, HWND_BOTTOM, HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    WINDOWPOS, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EVENT_SYSTEM_FOREGROUND, EnumThreadWindows, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE,
+    GWLP_HWNDPARENT, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IsWindow, IsWindowVisible,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_NCDESTROY, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::BOOL;
 
-use super::{screens, wide};
+use super::{desktop, screens, wide};
 use crate::SurfaceLevel;
 
 /// Identifiant de notre sous-classe (arbitraire, unique dans ce processus).
 const SUBCLASS_ID: usize = 0x7469_6479; // « tidy »
+
+/// États d'une surface, portés par la donnée de sa sous-classe : tout en bas…
+const AT_BOTTOM: usize = 0;
+/// … au-dessus de tout, pendant un accès rapide ([`raise`]) …
+const RAISED: usize = 1;
+/// … ou juste au-dessus du bureau, quand il est au premier plan.
+const OVER_DESKTOP: usize = 2;
+
+/// Surfaces posées sur le bureau (poignées), suivies par le crochet du premier plan.
+/// Ajoutées par [`make_surface`], retirées à la destruction de la fenêtre.
+static SURFACES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// État de notre sous-classe par fenêtre (`AT_BOTTOM`, `RAISED`, `OVER_DESKTOP`).
+static STATES: Mutex<std::collections::BTreeMap<usize, usize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Fenêtre du bureau de l'Explorateur si c'est la dernière fenêtre d'un autre processus
+/// passée au premier plan, 0 sinon.
+static DESKTOP: AtomicUsize = AtomicUsize::new(0);
 
 pub fn hwnd(window: &dyn HasWindowHandle) -> Option<HWND> {
     match window.window_handle().ok()?.as_raw() {
@@ -80,88 +112,304 @@ fn progman() -> HWND {
     unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
 }
 
+/// Ancien réglage, propriétaire `Progman` (`TIDY_WIN_DESKTOP=owner`) ?
 fn owner_mode() -> bool {
-    std::env::var("TIDY_WIN_DESKTOP").as_deref() != Ok("bottom")
+    static OWNER: OnceLock<bool> = OnceLock::new();
+    *OWNER.get_or_init(|| std::env::var("TIDY_WIN_DESKTOP").as_deref() == Ok("owner"))
 }
 
-/// Sous-classe : toute remontée dans la pile devient « tout en bas », sauf pendant un
-/// accès rapide (`raised` ≠ 0, voir [`raise`]).
+/// Fenêtre d'un autre processus ? (Lecture sans message : jamais bloquante.)
+fn foreign(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: lecture d'une fenêtre quelconque ; sortie locale (0 si elle a disparu).
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    // SAFETY: fonction sans argument.
+    pid != 0 && pid != unsafe { GetCurrentProcessId() }
+}
+
+/// Fenêtre du bureau de l'Explorateur (celle qui passe au premier plan après Win+D ou
+/// un clic sur le fond) ?
+fn is_desktop_window(hwnd: HWND) -> bool {
+    !hwnd.is_null() && matches!(desktop::class_of(hwnd).as_str(), "WorkerW" | "Progman")
+}
+
+/// Où insérer une surface pour qu'elle soit juste au-dessus de la fenêtre du bureau
+/// [`DESKTOP`] : sous la première fenêtre d'un autre processus qui la surmonte, ou tout
+/// en haut si aucune ne la surmonte (Win+D) ou si c'est une fenêtre « au-dessus de
+/// tout » (barre des tâches). `HWND_BOTTOM` si le bureau n'est plus au premier plan.
+/// Lectures seules, sans message : appelable depuis une procédure de fenêtre.
+fn above_desktop() -> HWND {
+    let desktop = DESKTOP.load(Ordering::Relaxed) as HWND;
+    // SAFETY: simple vérification d'une poignée quelconque.
+    if desktop.is_null() || unsafe { IsWindow(desktop) } == 0 {
+        return HWND_BOTTOM;
+    }
+    // SAFETY: lecture de l'ordre des fenêtres (nulle en haut de la pile).
+    let mut above = unsafe { GetWindow(desktop, GW_HWNDPREV) };
+    // Nos propres surfaces sont sautées (borne de sécurité si la pile change en route).
+    for _ in 0..1024 {
+        if above.is_null() || foreign(above) {
+            break;
+        }
+        // SAFETY: idem.
+        above = unsafe { GetWindow(above, GW_HWNDPREV) };
+    }
+    if above.is_null() || !foreign(above) {
+        return HWND_TOP;
+    }
+    // SAFETY: lecture du style d'une fenêtre existante (0 si elle a disparu).
+    let ex = unsafe { GetWindowLongPtrW(above, GWL_EXSTYLE) } as u32;
+    if ex & WS_EX_TOPMOST != 0 {
+        HWND_TOP
+    } else {
+        above
+    }
+}
+
+/// Sous-classe : toute remontée dans la pile devient « tout en bas » ([`AT_BOTTOM`]) ou
+/// « juste au-dessus du bureau » ([`OVER_DESKTOP`]) ; libre pendant un accès rapide
+/// ([`RAISED`], voir [`raise`]). Retirée à la destruction de la fenêtre.
 unsafe extern "system" fn keep_at_bottom(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
     _id: usize,
-    raised: usize,
+    state: usize,
 ) -> LRESULT {
-    if msg == WM_WINDOWPOSCHANGING && lparam != 0 && raised == 0 {
+    if msg == WM_WINDOWPOSCHANGING && lparam != 0 && state != RAISED {
         // SAFETY: pour WM_WINDOWPOSCHANGING, `lparam` pointe sur la WINDOWPOS que le
         // système nous laisse modifier.
         let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
         if pos.flags & SWP_NOZORDER == 0 {
-            pos.hwndInsertAfter = HWND_BOTTOM;
+            pos.hwndInsertAfter = if state == OVER_DESKTOP {
+                above_desktop()
+            } else {
+                HWND_BOTTOM
+            };
         }
+    }
+    if msg == WM_NCDESTROY {
+        forget_surface(hwnd);
+        // SAFETY: retire notre propre sous-classe de cette fenêtre, sur son thread,
+        // comme le demande la documentation (au plus tard à WM_NCDESTROY).
+        unsafe { RemoveWindowSubclass(hwnd, Some(keep_at_bottom), SUBCLASS_ID) };
     }
     // SAFETY: on rend la main à la procédure d'origine, avec les mêmes arguments.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// Accès rapide : passe la fenêtre au-dessus de toutes les applis et au premier plan
-/// (`raised`), ou la remet tout en bas. Le « toujours en bas » est suspendu entre les
-/// deux ; le propriétaire `Progman` reste (une fenêtre possédée peut passer au premier
-/// plan sans entraîner son propriétaire).
-///
-/// Attention : [`make_surface`] remet la fenêtre en bas ; ne pas l'appeler pendant un
-/// accès rapide.
-pub fn raise(hwnd: HWND, raised: bool) {
-    // SAFETY: `hwnd` est une fenêtre vivante de ce thread (trouvée par son titre) ; la
-    // sous-classe est la même que celle de `make_surface`, seule sa donnée change.
+/// Pose (ou remplace : même identifiant) la sous-classe avec cet état.
+fn set_state(hwnd: HWND, state: usize) {
+    // SAFETY: fenêtre de ce thread ; la procédure vit autant que le programme. Une
+    // seule sous-classe par fenêtre : SetWindowSubclass remplace la nôtre si elle
+    // existe déjà, seule sa donnée change.
+    if unsafe { SetWindowSubclass(hwnd, Some(keep_at_bottom), SUBCLASS_ID, state) } != 0 {
+        STATES
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(hwnd as usize, state);
+    }
+}
+
+/// État de la surface, `None` sans notre sous-classe. Tenu ici plutôt que relu par
+/// `GetWindowSubclass` : la version de base de `comctl32.dll` (sans manifeste) ne
+/// l'exporte que par numéro, et Windows refuserait de lancer l'exe.
+fn state_of(hwnd: HWND) -> Option<usize> {
+    STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(hwnd as usize))
+        .copied()
+}
+
+fn remember_surface(hwnd: HWND) {
+    let mut surfaces = SURFACES.lock().unwrap_or_else(|p| p.into_inner());
+    if !surfaces.contains(&(hwnd as usize)) {
+        surfaces.push(hwnd as usize);
+    }
+}
+
+fn forget_surface(hwnd: HWND) {
+    STATES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(hwnd as usize));
+    SURFACES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|&h| h != hwnd as usize);
+}
+
+fn is_surface(hwnd: HWND) -> bool {
+    SURFACES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains(&(hwnd as usize))
+}
+
+/// Copie de la liste : le verrou est rendu avant de toucher aux fenêtres (qui reçoivent
+/// alors des messages, sur ce même fil).
+fn surfaces() -> Vec<HWND> {
+    SURFACES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|&h| h as HWND)
+        .collect()
+}
+
+/// Passe la surface juste au-dessus du bureau, et l'y maintient.
+fn lift_over_desktop(hwnd: HWND) {
+    set_state(hwnd, OVER_DESKTOP);
+    // SAFETY: fenêtre de ce thread ; la sous-classe corrige la place demandée.
     unsafe {
-        SetWindowSubclass(hwnd, Some(keep_at_bottom), SUBCLASS_ID, usize::from(raised));
-        if raised {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-            );
-            // Peut être refusé si l'utilisateur travaille dans une autre appli : la
-            // fenêtre reste alors visible au-dessus, sans le clavier.
-            SetForegroundWindow(hwnd);
-        } else {
-            // HWND_BOTTOM retire aussi l'état « au-dessus de tout ».
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+        SetWindowPos(
+            hwnd,
+            above_desktop(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Remet la surface tout en bas, et l'y maintient.
+fn put_at_bottom(hwnd: HWND) {
+    set_state(hwnd, AT_BOTTOM);
+    // SAFETY: fenêtre de ce thread. HWND_BOTTOM retire aussi l'état « au-dessus de
+    // tout ».
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Place une surface hors accès rapide : au-dessus du bureau s'il est au premier
+/// plan (et sans propriétaire), sinon tout en bas.
+fn settle(hwnd: HWND) {
+    if !owner_mode() && DESKTOP.load(Ordering::Relaxed) != 0 && is_surface(hwnd) {
+        lift_over_desktop(hwnd);
+    } else {
+        put_at_bottom(hwnd);
+    }
+}
+
+/// Crochet du premier plan (fenêtres des autres processus seulement). Appelé sur le fil
+/// qui l'a installé (celui de l'interface), pendant qu'il pompe ses messages. Rien ici
+/// ne peut paniquer : verrous empoisonnés acceptés, aucune indexation.
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND || hwnd.is_null() || !foreign(hwnd) {
+        return;
+    }
+    let desktop = is_desktop_window(hwnd);
+    DESKTOP.store(if desktop { hwnd as usize } else { 0 }, Ordering::Relaxed);
+    for surface in surfaces() {
+        match state_of(surface) {
+            // Accès rapide (ou fenêtre sans notre sous-classe) : on n'y touche pas.
+            None | Some(RAISED) => {}
+            Some(_) if desktop => lift_over_desktop(surface),
+            Some(OVER_DESKTOP) => put_at_bottom(surface),
+            Some(_) => {}
         }
     }
 }
 
+/// Installe le crochet du premier plan, une fois par processus, sur ce fil (celui de
+/// l'interface, qui pompe ses messages : condition de `WINEVENT_OUTOFCONTEXT`).
+fn watch_foreground() {
+    static TRIED: AtomicBool = AtomicBool::new(false);
+    if TRIED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // État de départ : le bureau est peut-être déjà au premier plan.
+    // SAFETY: fonction sans argument.
+    let fg = unsafe { GetForegroundWindow() };
+    if is_desktop_window(fg) && foreign(fg) {
+        DESKTOP.store(fg as usize, Ordering::Relaxed);
+    }
+    // SAFETY: crochet hors contexte (aucune DLL injectée), procédure de cet exécutable,
+    // qui vit autant que le programme ; retiré par Windows à la fin du processus.
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_null() {
+        log::warn!("crochet du premier plan refusé : les boîtes ne survivront pas à Win+D");
+    }
+}
+
+/// Accès rapide : passe la fenêtre au-dessus de toutes les applis et au premier plan
+/// (`raised`), ou la remet à sa place (tout en bas, ou au-dessus du bureau s'il est au
+/// premier plan). Le maintien en bas est suspendu entre les deux.
+///
+/// Attention : [`make_surface`] remet la fenêtre à sa place ; ne pas l'appeler pendant
+/// un accès rapide.
+pub fn raise(hwnd: HWND, raised: bool) {
+    if !raised {
+        settle(hwnd);
+        return;
+    }
+    set_state(hwnd, RAISED);
+    // SAFETY: `hwnd` est une fenêtre vivante de ce thread (trouvée par son titre).
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        // Peut être refusé si l'utilisateur travaille dans une autre appli : la
+        // fenêtre reste alors visible au-dessus, sans le clavier.
+        SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn make_surface(hwnd: HWND, frame: Rect, level: SurfaceLevel) {
+    let on_desktop = level == SurfaceLevel::DesktopIcons;
     // SAFETY: `hwnd` est une fenêtre vivante de ce processus (créée par winit).
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let ex = (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-        if owner_mode() && level == SurfaceLevel::DesktopIcons {
+        if owner_mode() && on_desktop {
             let desktop = progman();
             if !desktop.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, desktop as isize);
             }
         }
-        // Une seule sous-classe par fenêtre : SetWindowSubclass remplace la nôtre si
-        // elle existe déjà (même identifiant).
-        SetWindowSubclass(hwnd, Some(keep_at_bottom), SUBCLASS_ID, 0);
-        let (x, y, w, h) = screens::to_physical(frame);
+    }
+    set_state(hwnd, AT_BOTTOM);
+    let (x, y, w, h) = screens::to_physical(frame);
+    // SAFETY: fenêtre vivante de ce processus.
+    unsafe {
         SetWindowPos(
             hwnd,
             HWND_BOTTOM,
@@ -170,6 +418,12 @@ pub fn make_surface(hwnd: HWND, frame: Rect, level: SurfaceLevel) {
             w,
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        )
+    };
+    if on_desktop && !owner_mode() {
+        remember_surface(hwnd);
+        watch_foreground();
+        // Bureau déjà au premier plan (après Win+D) : la boîte se montre aussitôt.
+        settle(hwnd);
     }
 }

@@ -26,7 +26,7 @@ Journaux : `<données>\logs\` (Options > Diagnostic > Ouvrir les journaux). Plus
 - [ ] **Win+D** (Afficher le bureau) : les boîtes **restent visibles** ; Win+D à nouveau : les applis reviennent, les boîtes restent dessous.
 - [ ] Clic sur le coin en bas à droite de la barre des tâches (Afficher le bureau) : même résultat.
 - [ ] Bureaux virtuels (Win+Ctrl+→) : noter si les boîtes suivent ou non.
-- [ ] Si Win+D cache les boîtes : quitter Tidy, relancer avec `$env:TIDY_WIN_DESKTOP = "bottom"` et refaire l'essai (variante sans propriétaire), puis me dire laquelle marche.
+- [ ] Si Win+D cache les boîtes : quitter Tidy, relancer avec `$env:TIDY_WIN_DESKTOP = "owner"` et refaire l'essai (ancienne variante, propriétaire `Progman` : à éviter si les clics se bloquent), puis me dire laquelle marche.
 
 **Déplacer, redimensionner, créer, supprimer**
 - [ ] La boîte se déplace par sa barre de titre, se redimensionne par ses bords et ses coins.

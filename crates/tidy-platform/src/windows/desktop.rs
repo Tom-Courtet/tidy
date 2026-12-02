@@ -51,16 +51,16 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect,
-    GetMessageW, GetParent, GetSystemMetrics, HHOOK, IsWindowVisible, MSG, MSLLHOOKSTRUCT,
+    CallNextHookEx, EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GetAncestor, GetClassNameW,
+    GetClientRect, GetMessageW, GetSystemMetrics, HHOOK, IsWindowVisible, MSG, MSLLHOOKSTRUCT,
     SM_CXDOUBLECLK, SM_CXICONSPACING, SM_CYDOUBLECLK, SM_CYICONSPACING, SMTO_ABORTIFHUNG, SW_HIDE,
-    SW_SHOW, SendMessageTimeoutW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, WH_MOUSE_LL,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
+    SW_SHOW, SendMessageTimeoutW, SetWindowsHookExW, ShowWindowAsync, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WindowFromPoint,
 };
 use windows_sys::core::BOOL;
 
 use super::{from_wide, screens, wide};
-use crate::convert::{MIN_SELECTION_SIDE, selection_rect};
+use crate::convert::{MIN_SELECTION_SIDE, empty_click, selection_rect};
 use crate::{Callback, IconDropCallback, RectCallback};
 
 /// `LVM_GETSELECTEDCOUNT` (commctrl.h).
@@ -74,7 +74,7 @@ const PRESS_DELAY: Duration = Duration::from_millis(60);
 /// Distance minimale (pixels) entre l'appui et le relâchement pour un glisser d'icône.
 const ICON_DRAG_MIN: i32 = 8;
 
-fn class_of(hwnd: HWND) -> String {
+pub(super) fn class_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 64];
     // SAFETY: tampon local, taille passée à l'API ; `hwnd` peut être nul (échec sans
     // effet).
@@ -142,20 +142,34 @@ pub fn set_icons_hidden(hidden: bool) -> Result<()> {
     if view.is_null() {
         bail!("liste des icônes du bureau introuvable");
     }
-    // SAFETY: fenêtre de l'Explorateur trouvée ci-dessus ; ShowWindow fonctionne d'un
-    // processus à l'autre et ne fait que montrer ou cacher.
-    unsafe { ShowWindow(view, if hidden { SW_HIDE } else { SW_SHOW }) };
+    // Version « async » : la demande est postée à l'Explorateur, sans attendre qu'il la
+    // traite. ShowWindow, d'un processus à l'autre, attendrait sa réponse : un
+    // Explorateur occupé (OneDrive, réseau) bloquerait le fil de l'agent.
+    // SAFETY: fenêtre de l'Explorateur trouvée ci-dessus ; simple demande de montrer ou
+    // cacher, sans pointeur.
+    unsafe { ShowWindowAsync(view, if hidden { SW_HIDE } else { SW_SHOW }) };
     Ok(())
 }
 
-/// La fenêtre sous le clic fait-elle partie du bureau de l'Explorateur ?
+/// La fenêtre sous le clic fait-elle partie du bureau de l'Explorateur ? Même fenêtre
+/// racine que la vue du bureau (`SHELLDLL_DefView`), ou `Progman` : une liste
+/// d'icônes d'une vieille boîte Ouvrir/Enregistrer, ou une autre `WorkerW`, n'en font
+/// pas partie. Lit les fenêtres de l'Explorateur : jamais dans le crochet souris.
 fn is_desktop(hwnd: HWND) -> bool {
-    match class_of(hwnd).as_str() {
-        "SHELLDLL_DefView" | "Progman" | "WorkerW" => true,
-        // SAFETY: lecture du parent d'une fenêtre existante.
-        "SysListView32" => class_of(unsafe { GetParent(hwnd) }) == "SHELLDLL_DefView",
-        _ => false,
+    if hwnd.is_null() {
+        return false;
     }
+    if class_of(hwnd) == "Progman" {
+        return true;
+    }
+    let view = def_view();
+    if view.is_null() {
+        return false;
+    }
+    // SAFETY: simples lectures de la hiérarchie de fenêtres existantes (nulle si
+    // l'une a disparu entre-temps).
+    let (root, desktop) = unsafe { (GetAncestor(hwnd, GA_ROOT), GetAncestor(view, GA_ROOT)) };
+    !root.is_null() && root == desktop
 }
 
 /// Le point (pixels physiques) est-il sur le bureau de l'Explorateur ?
@@ -205,8 +219,12 @@ fn spot_in(p: POINT, index: usize, cell: (i32, i32), size: (i32, i32)) -> IconPo
 }
 
 /// Aucune icône sélectionnée (ou icônes masquées) : le double-clic était sur le vide.
+/// Explorateur sans réponse dans le délai : faux (voir [`empty_click`]).
 fn nothing_selected() -> bool {
-    selected_count().is_none_or(|count| count == 0)
+    let view = folder_view();
+    // SAFETY: lecture de l'état d'une fenêtre (nulle : faux).
+    let visible = !view.is_null() && unsafe { IsWindowVisible(view) } != 0;
+    empty_click(visible, if visible { count_in(view) } else { None })
 }
 
 /// Nombre d'icônes sélectionnées ; `None` si les icônes sont masquées ou si
@@ -217,6 +235,12 @@ fn selected_count() -> Option<usize> {
     if view.is_null() || unsafe { IsWindowVisible(view) } == 0 {
         return None;
     }
+    count_in(view)
+}
+
+/// Nombre d'icônes sélectionnées dans la liste `view` ; `None` si l'Explorateur ne
+/// répond pas dans le délai.
+fn count_in(view: HWND) -> Option<usize> {
     let mut count = 0usize;
     // SAFETY: message sans pointeur (aucune mémoire à partager entre processus) ; délai
     // court si l'Explorateur ne répond pas.
@@ -377,6 +401,14 @@ fn on_drag_release(end: POINT) {
         on_icon_release(press.start, end);
         return;
     }
+    if press.on_empty.is_none() {
+        // Appui pas encore classé (Explorateur lent) : peut-être une icône déplacée sur
+        // le bureau. Le signaler ne coûte qu'une vérification des icônes rangées.
+        if far(press.start, end) && is_desktop_at(end) {
+            icon_moved();
+        }
+        return;
+    }
     if press.on_empty != Some(true) || ON_DRAG.get().is_none() {
         return;
     }
@@ -397,18 +429,29 @@ fn watching_release() -> bool {
     ON_DRAG.get().is_some() || ON_ICON_DROP.get().is_some() || ON_ICON_MOVE.get().is_some()
 }
 
+/// Relâchement assez loin de l'appui pour un glisser d'icône ?
+fn far(start: POINT, end: POINT) -> bool {
+    (end.x - start.x).abs() >= ICON_DRAG_MIN || (end.y - start.y).abs() >= ICON_DRAG_MIN
+}
+
+/// Une icône a (peut-être) été déplacée sur le bureau : la disposition gardée ne vaut
+/// plus, et l'application est prévenue.
+fn icon_moved() {
+    super::icons::forget_layout();
+    if let Some(callback) = ON_ICON_MOVE.get() {
+        callback();
+    }
+}
+
 /// Icônes glissées depuis le bureau puis lâchées assez loin : sur le bureau, le
 /// déplacement est signalé ; ailleurs, les icônes sélectionnées (celles qu'on a
 /// glissées) sont lues à part, puis signalées.
 fn on_icon_release(start: POINT, end: POINT) {
-    let far = (end.x - start.x).abs() >= ICON_DRAG_MIN || (end.y - start.y).abs() >= ICON_DRAG_MIN;
-    if !far {
+    if !far(start, end) {
         return;
     }
     if is_desktop_at(end) {
-        if let Some(callback) = ON_ICON_MOVE.get() {
-            callback();
-        }
+        icon_moved();
         return;
     }
     if ON_ICON_DROP.get().is_none() {

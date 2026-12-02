@@ -46,6 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
+use crate::convert::{OpenRetry, open_retry};
 use crate::{
     Callback, DesktopPlatform, FileDragEnd, IconImage, LoginState, RectCallback, ResizeStep,
     SessionCallback, SurfaceLevel,
@@ -173,19 +174,30 @@ impl DesktopPlatform for WindowsPlatform {
         // Dossier de travail, comme depuis l'Explorateur (scripts `.bat`).
         let dir = shell::working_dir(path).map(|d| wide(&d.to_string_lossy()));
         let started = std::time::Instant::now();
-        // Premier essai sans message d'erreur de Windows : il y en a un second.
+        // Premier essai sans message d'erreur de Windows : il peut y en avoir un second.
         let mut result = shell_execute(&file, dir.as_deref(), dir.is_some());
-        // Refus avec ce dossier (lecteur ou partage réseau injoignable, VPN,
-        // variable d'environnement inconnue de Tidy) : nouvel essai sans, comme
-        // l'Explorateur qui lance quand même le raccourci.
         if let Err(e) = &result
             && dir.is_some()
         {
-            log::info!(
-                "ouverture de {} avec son dossier de travail refusée ({e}) : nouvel essai sans",
-                path.display()
-            );
-            result = shell_execute(&file, None, false);
+            match open_retry(e.raw_os_error(), started.elapsed()) {
+                // Dossier injoignable (lecteur ou partage réseau, VPN, variable
+                // d'environnement inconnue de Tidy) : nouvel essai sans, comme
+                // l'Explorateur qui lance quand même le raccourci.
+                OpenRetry::WithoutDir => {
+                    log::info!(
+                        "ouverture de {} avec son dossier de travail refusée ({e}) : nouvel essai sans",
+                        path.display()
+                    );
+                    result = shell_execute(&file, None, false);
+                }
+                // Sans appli associée : Windows propose lui-même « Ouvrir avec ».
+                OpenRetry::ShowError => {
+                    result = shell_execute(&file, dir.as_deref(), false);
+                }
+                // Refus de l'utilisateur, autre erreur ou premier essai déjà long : rien
+                // à gagner à recommencer.
+                OpenRetry::No => {}
+            }
         }
         let took = started.elapsed();
         if took >= std::time::Duration::from_secs(2) {
@@ -288,8 +300,10 @@ impl DesktopPlatform for WindowsPlatform {
 /// donné (chaînes UTF-16 terminées par un zéro). Attend la fin du lancement. `quiet` :
 /// sans message d'erreur de Windows (un autre essai suit).
 fn shell_execute(file: &[u16], dir: Option<&[u16]>, quiet: bool) -> std::io::Result<()> {
-    // Le Shell s'appuie sur COM (extensions, raccourcis) : ce fil peut être neuf.
-    icons::com_init();
+    // Le Shell s'appuie sur COM (extensions, raccourcis) : ce fil peut être neuf (fil
+    // d'ouverture éphémère), la session COM est refermée à la fin. L'erreur est lue
+    // avant (expression finale).
+    let _com = icons::ComGuard::init();
     let verb = wide("open");
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,

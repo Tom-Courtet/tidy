@@ -140,3 +140,26 @@ Journaux : `<données>\logs\`.
 - [ ] Désinstaller : les deux entrées disparaissent du menu.
 - [ ] Glisser la Corbeille du bureau sur une boîte, même juste après l'avoir cliquée pour la première fois : elle entre dans la boîte et quitte le bureau. Sinon, joindre les lignes « icônes glissées depuis le bureau » et « éléments système lâchés » du journal.
 - [ ] Tracer un rectangle sur le vide du bureau qui finit sur une boîte : pas de Corbeille ajoutée par erreur ; la proposition « créer une boîte » reste comme avant.
+
+## Stabilité Windows
+
+Clics bloqués partout, gels : les boîtes n'ont plus de propriétaire `Progman` (files d'entrée de Tidy et de l'Explorateur séparées), un crochet du premier plan les garde visibles après Win+D.
+
+- [ ] **Win+D** : les boîtes restent visibles par-dessus le bureau ; Win+D à nouveau : les applis reviennent **au-dessus** des boîtes.
+- [ ] Clic sur le coin en bas à droite de la barre des tâches (Afficher le bureau) : même résultat.
+- [ ] Après Win+D, cliquer dans une boîte, ouvrir un élément, renommer : la boîte reste visible ; puis Alt+Tab vers une appli : la boîte repasse dessous.
+- [ ] Applis ouvertes, clic sur un coin vide du fond d'écran, puis clic dans une boîte à moitié cachée par une appli : la boîte **ne passe pas** devant l'appli.
+- [ ] Après Win+D, créer une boîte (double-clic ou rectangle sur le bureau) : elle apparaît tout de suite, pas cachée derrière le bureau.
+- [ ] Accès rapide (raccourci clavier) puis retour, avant et après Win+D : les boîtes reviennent à leur place (dessous les applis, ou visibles sur le bureau affiché).
+- [ ] Widgets épinglés « au-dessus » : inchangés par Win+D et par les changements d'appli.
+- [ ] Glisser des éléments d'une boîte vers l'Explorateur, vers le bureau, vers une autre boîte, puis cliquer partout (barre des tâches, menu Démarrer, autres applis) : **aucun clic bloqué**, sans Échap.
+- [ ] Appuyer sur un élément d'une boîte et relâcher tout de suite en bougeant à peine (plusieurs fois, vite) : pas de glisser qui reste accroché ; journal : éventuellement « glisser-déposer non lancé » ou « bouton jamais vu enfoncé ».
+- [ ] Clic droit sur un élément d'une boîte, choisir « Propriétés », « Envoyer vers », « Ouvrir avec » : les boîtes restent réactives pendant que la commande travaille.
+- [ ] Vieille appli avec une boîte Ouvrir/Enregistrer « classique » (ex. : Paint de Windows 7, `regedit` → Fichier → Importer, un vieux logiciel) : double-cliquer sur un fichier et sur un vide de la liste : **aucune** boîte Tidy créée, rien de masqué.
+- [ ] Explorateur lent (OneDrive en pleine synchronisation, juste après l'ouverture de session) : double-cliquer sur une icône du bureau l'ouvre, sans créer de boîte ni masquer le bureau.
+- [ ] Masquer/montrer toutes les icônes (accès rapide, « tout masquer ») pendant que l'Explorateur rame : Tidy ne gèle pas.
+- [ ] Déplacer une icône du bureau puis, aussitôt, cliquer dessus et tracer un rectangle à côté : l'icône est reconnue à sa nouvelle place (pas de proposition « créer une boîte » sur un appui sur l'icône).
+- [ ] Raccourci dont le « Démarrer dans » est un partage réseau injoignable (VPN débranché) : il s'ouvre (journal : « nouvel essai sans »). Raccourci d'une appli qui demande les droits d'administrateur, répondre **Non** : la question ne revient pas une seconde fois.
+- [ ] Fichier sans appli associée (extension inventée, ex. `essai.zzz`) dans une boîte : double-clic → Windows propose « Ouvrir avec ».
+- [ ] Laisser Tidy tourner une journée (ouvrir, fermer, renommer beaucoup) : pas de ralentissement progressif.
+- [ ] Si un problème de Win+D apparaît : relancer avec `$env:TIDY_WIN_DESKTOP = "owner"` (ancien réglage) pour comparer, et dire lequel marche ; joindre les journaux.
