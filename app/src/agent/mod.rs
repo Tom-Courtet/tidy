@@ -55,11 +55,20 @@ enum UserEvent {
     Quit,
 }
 
+/// Âge au-delà duquel un fichier temporaire d'écriture est abandonné (retiré au
+/// démarrage de l'agent).
+const STALE_TEMP: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Lance l'agent ; rend la main quand on le quitte. `open_manager` : ouvrir aussi la
 /// fenêtre principale (lancement à la main, pas à l'ouverture de session).
 pub fn run(store: Store, lock: ipc::InstanceLock, open_manager: bool) -> Result<()> {
     let (listener, auth) = ipc::bind(&store, &lock)?;
     let _socket_guard = SocketGuard(store.socket_path());
+    // Fichiers temporaires laissés par une écriture interrompue (plantage, coupure).
+    let cleaned = store.clean_stale_temp(STALE_TEMP);
+    if cleaned > 0 {
+        log::info!("{cleaned} fichier(s) temporaire(s) d'écritures interrompues retiré(s)");
+    }
     let settings: Settings = store.load();
     crate::lang::apply(settings.language);
 
@@ -360,16 +369,10 @@ impl App {
     }
 
     fn save_settings(&mut self, change: impl FnOnce(&mut Settings)) {
-        let mut settings = match self.store.load_checked::<Settings>() {
-            Ok(settings) => settings,
-            Err(e) => {
-                // Ne pas remplacer des réglages illisibles par les valeurs par défaut.
-                log::error!("réglages non enregistrés : {e:#}");
-                return;
-            }
-        };
-        change(&mut settings);
-        if let Err(e) = self.store.save(&settings) {
+        // Sous verrou, sur le fichier relu : un changement de la fenêtre principale ou
+        // du bureau fait au même moment n'est pas écrasé. Réglages illisibles : jamais
+        // remplacés par les valeurs par défaut.
+        if let Err(e) = self.store.update(change) {
             log::error!("réglages non enregistrés : {e:#}");
         }
         self.reload_settings();

@@ -3,7 +3,7 @@
 //! - **Instantané** : copie de [`DesktopState`] (boîtes, placements, onglets, cases de
 //!   la grille libre, widgets, règles), avec sa date, son nom et son type
 //!   ([`SnapshotKind`]). Les automatiques sont pris à chaque changement de disposition
-//!   (par l'agent, regroupés, sans doublon) et élagués au-delà de
+//!   (par l'agent, regroupés, sans reprendre une disposition récente) et élagués au-delà de
 //!   [`crate::settings::SnapshotSettings::keep`] ; le premier et les manuels ne
 //!   s'effacent qu'à la main.
 //! - **Disposition nommée** : un « espace de travail » enregistré sous un nom, avec un
@@ -119,6 +119,11 @@ pub struct LayoutIndex {
     /// Le premier instantané a déjà été pris (même s'il a été effacé depuis).
     #[serde(default)]
     pub first_taken: bool,
+    /// Version de [`fingerprint`] qui a calculé les empreintes notées (0 : avant
+    /// l'empreinte de la seule disposition). Plus ancienne que
+    /// [`FINGERPRINT_VERSION`] : à recalculer ([`Layouts::refresh_fingerprints`]).
+    #[serde(default)]
+    pub fingerprint_version: u32,
 }
 
 impl Default for LayoutIndex {
@@ -128,6 +133,7 @@ impl Default for LayoutIndex {
             snapshots: Vec::new(),
             layouts: Vec::new(),
             first_taken: false,
+            fingerprint_version: FINGERPRINT_VERSION,
         }
     }
 }
@@ -203,12 +209,65 @@ fn remove_state(store: &Store, id: Uuid) {
     }
 }
 
-/// Empreinte de la **disposition** : boîtes (placements, onglets, cases, apparence…),
-/// règles et widgets. Les icônes hors boîte et les éléments non affectés n'y entrent
-/// pas : un fichier qui arrive sur le bureau ne change pas la disposition. FNV-1a sur
-/// le JSON, stable d'une version de Rust à l'autre.
+/// Version de [`fingerprint`] (à changer avec son calcul).
+pub const FINGERPRINT_VERSION: u32 = 2;
+
+/// Instantanés automatiques récents comparés à l'état avant d'en prendre un nouveau
+/// (une disposition qui revient, comme une boîte enroulée puis déroulée, n'est pas
+/// reprise).
+pub const DEDUPE_RECENT: usize = 3;
+
+/// Ce qui, d'une boîte, fait la disposition.
+#[derive(Serialize)]
+struct BoxLayout<'a> {
+    id: crate::model::BoxId,
+    name: &'a str,
+    kind: &'a crate::model::BoxKind,
+    placement: &'a Placement,
+    appearance: &'a Option<crate::model::Appearance>,
+    view: crate::model::ViewMode,
+    tabs: Vec<&'a str>,
+}
+
+/// Ce qui, d'un widget, fait la disposition.
+#[derive(Serialize)]
+struct WidgetLayout<'a> {
+    id: Uuid,
+    kind: &'a str,
+    placement: &'a Placement,
+}
+
+/// Empreinte de la **disposition** : boîtes (identifiant, nom, placement, apparence,
+/// vue, noms des onglets), règles, widgets et leur placement. Le contenu des boîtes
+/// (éléments, cases), l'état de l'interface (onglet actif, boîte enroulée), les icônes
+/// hors boîte, les non affectés et les réglages des widgets (texte d'une note…) n'y
+/// entrent pas : un fichier qui arrive sur le bureau, une boîte qui s'enroule toute
+/// seule ne changent pas la disposition. FNV-1a sur le JSON, stable d'une version de
+/// Rust à l'autre.
 pub fn fingerprint(state: &DesktopState) -> u64 {
-    let parts = (&state.boxes, &state.rules, &state.widgets);
+    let boxes: Vec<BoxLayout> = state
+        .boxes
+        .iter()
+        .map(|b| BoxLayout {
+            id: b.id,
+            name: &b.name,
+            kind: &b.kind,
+            placement: &b.placement,
+            appearance: &b.appearance,
+            view: b.view,
+            tabs: b.tabs.iter().map(|t| t.name.as_str()).collect(),
+        })
+        .collect();
+    let widgets: Vec<WidgetLayout> = state
+        .widgets
+        .iter()
+        .map(|w| WidgetLayout {
+            id: w.id,
+            kind: &w.kind,
+            placement: &w.placement,
+        })
+        .collect();
+    let parts = (&boxes, &state.rules, &widgets);
     let bytes = serde_json::to_vec(&parts).unwrap_or_default();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
@@ -404,7 +463,7 @@ pub fn thumbnail(
 #[derive(Debug, Clone, PartialEq)]
 pub enum Taken {
     New(SnapshotMeta),
-    /// Identique au dernier instantané : rien de pris.
+    /// Identique à un instantané récent : rien de pris.
     Duplicate,
 }
 
@@ -424,18 +483,44 @@ impl Layouts {
         &self.store
     }
 
-    /// Index (illisible : mis de côté en `.bad`, index vide).
-    pub fn index(&self) -> LayoutIndex {
-        self.store.load()
+    /// Index. Contenu illisible : mis de côté en `.bad` (l'agent en est l'écrivain),
+    /// index vide. Lecture impossible (fichier tenu un instant par un autre
+    /// programme) : `Err`, pour ne jamais réécrire un index vide par-dessus le vrai.
+    pub fn index(&self) -> Result<LayoutIndex> {
+        self.store.load_checked()
     }
 
     fn save_index(&self, index: &LayoutIndex) -> Result<()> {
         self.store.save(index)
     }
 
-    /// Prend un instantané de `state`. Un automatique identique au dernier instantané
-    /// n'est pas pris ; le tout premier devient [`SnapshotKind::First`]. Les
-    /// automatiques au-delà de `keep` sont élagués.
+    /// Recalcule les empreintes notées par une ancienne version de [`fingerprint`]
+    /// (une fois, au démarrage de l'agent) : sans cela, la comparaison avec les
+    /// derniers instantanés et « revenir à la disposition précédente » se
+    /// tromperaient. Rend `true` si l'index a été réécrit.
+    pub fn refresh_fingerprints(&self) -> Result<bool> {
+        let mut index = self.index()?;
+        if index.fingerprint_version >= FINGERPRINT_VERSION {
+            return Ok(false);
+        }
+        for s in &mut index.snapshots {
+            if let Ok(state) = load_state(&self.store, s.id) {
+                s.hash = fingerprint(&state);
+            }
+        }
+        for l in &mut index.layouts {
+            if let Ok(state) = load_state(&self.store, l.id) {
+                l.hash = fingerprint(&state);
+            }
+        }
+        index.fingerprint_version = FINGERPRINT_VERSION;
+        self.save_index(&index)?;
+        Ok(true)
+    }
+
+    /// Prend un instantané de `state`. Un automatique identique à l'un des
+    /// [`DEDUPE_RECENT`] derniers instantanés n'est pas pris ; le tout premier devient
+    /// [`SnapshotKind::First`]. Les automatiques au-delà de `keep` sont élagués.
     pub fn take(
         &self,
         state: &DesktopState,
@@ -445,9 +530,16 @@ impl Layouts {
         keep: usize,
         now: Timestamp,
     ) -> Result<Taken> {
-        let mut index = self.index();
+        let mut index = self.index()?;
         let hash = fingerprint(state);
-        if kind == SnapshotKind::Auto && index.snapshots.last().is_some_and(|s| s.hash == hash) {
+        if kind == SnapshotKind::Auto
+            && index
+                .snapshots
+                .iter()
+                .rev()
+                .take(DEDUPE_RECENT)
+                .any(|s| s.hash == hash)
+        {
             return Ok(Taken::Duplicate);
         }
         let kind = if index.first_taken {
@@ -480,7 +572,7 @@ impl Layouts {
 
     /// Applique le nombre gardé (réglage changé).
     pub fn prune_to(&self, keep: usize) -> Result<usize> {
-        let mut index = self.index();
+        let mut index = self.index()?;
         let removed = prune(&mut index.snapshots, keep);
         if removed.is_empty() {
             return Ok(0);
@@ -493,7 +585,7 @@ impl Layouts {
     }
 
     pub fn rename_snapshot(&self, id: Uuid, name: &str) -> Result<()> {
-        let mut index = self.index();
+        let mut index = self.index()?;
         let Some(s) = index.snapshots.iter_mut().find(|s| s.id == id) else {
             bail!("instantané introuvable");
         };
@@ -504,7 +596,7 @@ impl Layouts {
     /// Efface un instantané (de n'importe quel type : c'est l'utilisateur qui le
     /// demande).
     pub fn delete_snapshot(&self, id: Uuid) -> Result<()> {
-        let mut index = self.index();
+        let mut index = self.index()?;
         let before = index.snapshots.len();
         index.snapshots.retain(|s| s.id != id);
         if index.snapshots.len() == before {
@@ -521,7 +613,7 @@ impl Layouts {
         if name.is_empty() {
             bail!("nom vide");
         }
-        let mut index = self.index();
+        let mut index = self.index()?;
         let layout = NamedLayout {
             id: Uuid::new_v4(),
             name: name.to_owned(),
@@ -540,7 +632,7 @@ impl Layouts {
 
     /// Remplace le contenu d'une disposition nommée par `state`.
     pub fn update_layout(&self, id: Uuid, state: &DesktopState, now: Timestamp) -> Result<()> {
-        let mut index = self.index();
+        let mut index = self.index()?;
         let Some(l) = index.layouts.iter_mut().find(|l| l.id == id) else {
             bail!("disposition introuvable");
         };
@@ -556,7 +648,7 @@ impl Layouts {
         if name.is_empty() {
             bail!("nom vide");
         }
-        let mut index = self.index();
+        let mut index = self.index()?;
         let Some(l) = index.layouts.iter_mut().find(|l| l.id == id) else {
             bail!("disposition introuvable");
         };
@@ -568,7 +660,7 @@ impl Layouts {
     /// fenêtre principale (elle connaît tous les raccourcis) ; ici, un raccourci déjà
     /// pris par une autre disposition est seulement retiré de celle-ci.
     pub fn set_layout_hotkey(&self, id: Uuid, hotkey: Option<String>) -> Result<()> {
-        let mut index = self.index();
+        let mut index = self.index()?;
         if !index.layouts.iter().any(|l| l.id == id) {
             bail!("disposition introuvable");
         }
@@ -583,7 +675,7 @@ impl Layouts {
     }
 
     pub fn delete_layout(&self, id: Uuid) -> Result<()> {
-        let mut index = self.index();
+        let mut index = self.index()?;
         let before = index.layouts.len();
         index.layouts.retain(|l| l.id != id);
         if index.layouts.len() == before {
@@ -715,7 +807,9 @@ mod tests {
         assert!(
             matches!(manual, Taken::New(ref m) if m.kind == SnapshotKind::Manual && m.name == "Travail")
         );
-        for (i, s) in [&b, &a, &b].into_iter().enumerate() {
+        let c = state_with(&["Documents", "Images", "Jeux"]);
+        let d = state_with(&["Musique"]);
+        for (i, s) in [&b, &c, &d].into_iter().enumerate() {
             layouts
                 .take(
                     s,
@@ -727,7 +821,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let index = layouts.index();
+        let index = layouts.index().unwrap();
         let kinds: Vec<SnapshotKind> = index.snapshots.iter().map(|s| s.kind).collect();
         assert_eq!(
             kinds,
@@ -744,32 +838,36 @@ mod tests {
         assert_eq!(load_state(layouts.store(), first.id).unwrap(), a);
         assert_eq!(
             load_state(layouts.store(), index.snapshots[3].id).unwrap(),
-            b
+            d
         );
         assert_eq!(peek_index(layouts.store()), index);
 
         // Renommer, effacer (même le premier, à la main).
         layouts.rename_snapshot(first.id, "Installation").unwrap();
-        assert_eq!(layouts.index().snapshots[0].name, "Installation");
+        assert_eq!(layouts.index().unwrap().snapshots[0].name, "Installation");
         layouts.delete_snapshot(first.id).unwrap();
-        assert!(layouts.index().snapshot(first.id).is_none());
+        assert!(layouts.index().unwrap().snapshot(first.id).is_none());
         assert!(!state_path(layouts.store(), first.id).exists());
         assert!(layouts.delete_snapshot(first.id).is_err());
+        // Une disposition déjà parmi les trois derniers instantanés (le manuel compris)
+        // n'est pas reprise.
+        for s in [&d, &c, &a] {
+            let next = layouts
+                .take(
+                    s,
+                    SnapshotKind::Auto,
+                    SnapshotReason::Changed,
+                    "",
+                    2,
+                    at(30),
+                )
+                .unwrap();
+            assert_eq!(next, Taken::Duplicate);
+        }
         // Le premier ne revient pas : le suivant reste automatique.
         let next = layouts
             .take(
                 &b,
-                SnapshotKind::Auto,
-                SnapshotReason::Changed,
-                "",
-                2,
-                at(30),
-            )
-            .unwrap();
-        assert_eq!(next, Taken::Duplicate);
-        let next = layouts
-            .take(
-                &a,
                 SnapshotKind::Auto,
                 SnapshotReason::Changed,
                 "",
@@ -779,6 +877,26 @@ mod tests {
             .unwrap();
         assert!(matches!(next, Taken::New(m) if m.kind == SnapshotKind::Auto));
         assert_eq!(layouts.prune_to(1).unwrap(), 1);
+    }
+
+    /// Empreintes d'une ancienne version : recalculées une fois.
+    #[test]
+    fn old_fingerprints_are_refreshed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let layouts = Layouts::new(Store::open(dir.path()).unwrap());
+        let a = state_with(&["A"]);
+        layouts
+            .take(&a, SnapshotKind::Manual, SnapshotReason::User, "", 5, at(0))
+            .unwrap();
+        let mut index = layouts.index().unwrap();
+        index.snapshots[0].hash = 42;
+        index.fingerprint_version = 0;
+        layouts.save_index(&index).unwrap();
+        assert!(layouts.refresh_fingerprints().unwrap());
+        let index = layouts.index().unwrap();
+        assert_eq!(index.snapshots[0].hash, fingerprint(&a));
+        assert_eq!(index.fingerprint_version, FINGERPRINT_VERSION);
+        assert!(!layouts.refresh_fingerprints().unwrap());
     }
 
     #[test]
@@ -801,16 +919,54 @@ mod tests {
         );
     }
 
+    /// Seule la disposition compte : ni le contenu des boîtes, ni l'état de
+    /// l'interface, ni les icônes hors boîte.
     #[test]
-    fn fingerprint_ignores_loose_icons() {
+    fn fingerprint_covers_only_the_layout() {
         let mut a = state_with(&["A"]);
+        a.widgets.push(crate::model::WidgetInstance {
+            id: Uuid::new_v4(),
+            kind: "notes".into(),
+            settings: serde_json::json!({ "text": "un" }),
+            placement: Placement::default(),
+            frozen: false,
+            exclude_from_quick_hide: false,
+        });
         let before = fingerprint(&a);
         a.loose
             .insert(ItemRef("x.txt".into()), LooseIcon::default());
         a.unassigned.push(ItemRef("y.txt".into()));
-        assert_eq!(fingerprint(&a), before);
+        a.boxes[0].tabs[0].items.push(ItemRef("z.txt".into()));
         a.boxes[0].rolled_up = true;
-        assert_ne!(fingerprint(&a), before);
+        a.boxes[0].active_tab = 1;
+        a.widgets[0].settings = serde_json::json!({ "text": "deux" });
+        assert_eq!(fingerprint(&a), before);
+
+        let changes: [fn(&mut DesktopState); 5] = [
+            |s| s.boxes[0].name = "B".into(),
+            |s| s.boxes[0].tabs[0].name = "Onglet".into(),
+            |s| s.boxes[0].view = crate::model::ViewMode::List,
+            |s| {
+                s.boxes[0].placement.by_screen_set.push(ScreenPlacement {
+                    screen_set: ScreenSetKey::of(&[]),
+                    screen: ScreenId("x".into()),
+                    screen_size: Size {
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    rect: Rect::new(1.0, 2.0, 3.0, 4.0),
+                })
+            },
+            |s| s.widgets[0].placement = s.boxes[0].placement.clone(),
+        ];
+        let mut s = a.clone();
+        let mut last = fingerprint(&s);
+        for change in changes {
+            change(&mut s);
+            let now = fingerprint(&s);
+            assert_ne!(now, last);
+            last = now;
+        }
     }
 
     #[test]
@@ -828,17 +984,17 @@ mod tests {
         layouts
             .set_layout_hotkey(g, Some("control+alt+Digit1".into()))
             .unwrap();
-        let index = layouts.index();
+        let index = layouts.index().unwrap();
         assert_eq!(index.layout(w).unwrap().hotkey, None, "pris par l'autre");
         assert_eq!(index.hotkeys(), vec![(g, "control+alt+Digit1".into())]);
         layouts.update_layout(w, &game, at(5)).unwrap();
         assert_eq!(load_state(layouts.store(), w).unwrap(), game);
-        assert_eq!(layouts.index().layout(w).unwrap().boxes, 2);
+        assert_eq!(layouts.index().unwrap().layout(w).unwrap().boxes, 2);
         layouts.rename_layout(w, "Soir").unwrap();
-        assert_eq!(layouts.index().layout(w).unwrap().name, "Soir");
+        assert_eq!(layouts.index().unwrap().layout(w).unwrap().name, "Soir");
         layouts.delete_layout(w).unwrap();
         assert!(!state_path(layouts.store(), w).exists());
-        assert_eq!(layouts.index().layouts.len(), 1);
+        assert_eq!(layouts.index().unwrap().layouts.len(), 1);
     }
 
     #[test]

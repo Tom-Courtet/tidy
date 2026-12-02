@@ -5,10 +5,11 @@
 //! - **Instantanés automatiques** : un fil relève la date de `desktop.json` (écrit par le
 //!   seul processus du bureau, ou par l'agent quand le bureau ne tourne pas). Après un
 //!   changement, il attend [`QUIET`] de calme (au plus [`MAX_WAIT`]) et laisse au moins
-//!   [`MIN_INTERVAL`] entre deux instantanés ; un état identique au dernier instantané
-//!   n'est pas repris (`tidy_core::layouts::Layouts::take`). Relever une date est sûr
-//!   et ne coûte presque rien ; les événements du bus ne suffiraient pas (le bureau
-//!   enregistre ses déplacements sans prévenir l'agent).
+//!   [`MIN_INTERVAL`] entre deux instantanés ; une disposition identique à l'un des
+//!   derniers instantanés n'est pas reprise (`tidy_core::layouts::Layouts::take`, qui
+//!   ne regarde que la disposition : ni le contenu des boîtes ni leur enroulement).
+//!   Relever une date est sûr et ne coûte presque rien ; les événements du bus ne
+//!   suffiraient pas (le bureau enregistre ses déplacements sans prévenir l'agent).
 //! - **Restaurer** (instantané ou disposition nommée) : un instantané de sécurité de
 //!   l'état actuel, puis une `DesktopCommand::Replace` routée comme les autres
 //!   ([`super::organizer::send`]) : le processus du bureau reste le seul écrivain.
@@ -49,7 +50,7 @@ const QUIET: Duration = Duration::from_secs(3);
 /// Attente maximale (changements continus) avant de prendre l'instantané.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Écart minimal entre deux instantanés automatiques.
-const MIN_INTERVAL: Duration = Duration::from_secs(5);
+const MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Une demande à la fois (fil des instantanés, socket, raccourcis, menu).
 static BUSY: Mutex<()> = Mutex::new(());
@@ -83,6 +84,14 @@ fn modified(store: &Store) -> Option<SystemTime> {
 
 /// Boucle du fil des instantanés.
 fn watch(store: &Store, bus: &EventBus) {
+    {
+        let _busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
+        match Layouts::new(store.clone()).refresh_fingerprints() {
+            Ok(true) => log::info!("instantanés : empreintes recalculées"),
+            Ok(false) => {}
+            Err(e) => log::warn!("instantanés : empreintes non recalculées : {e:#}"),
+        }
+    }
     auto_snapshot(store, bus);
     let mut last = modified(store);
     let mut dirty_since: Option<Instant> = None;
@@ -101,9 +110,12 @@ fn watch(store: &Store, bus: &EventBus) {
         };
         let settled = changed_at.elapsed() >= QUIET || since.elapsed() >= MAX_WAIT;
         if settled && taken_at.elapsed() >= MIN_INTERVAL {
-            auto_snapshot(store, bus);
+            // Un état sans changement de disposition (boîte enroulée, élément rangé)
+            // ne compte pas : le prochain vrai changement n'attend pas.
+            if auto_snapshot(store, bus) {
+                taken_at = Instant::now();
+            }
             dirty_since = None;
-            taken_at = Instant::now();
         }
     }
 }
@@ -131,26 +143,33 @@ fn read_desktop(store: &Store) -> Option<DesktopState> {
         .ok()
 }
 
-/// Prend un instantané automatique si le réglage le demande et si la disposition a
-/// changé depuis le dernier.
-fn auto_snapshot(store: &Store, bus: &EventBus) {
+/// Prend un instantané automatique si le réglage le demande et si la disposition
+/// diffère des derniers instantanés. `true` : un instantané a été pris.
+fn auto_snapshot(store: &Store, bus: &EventBus) -> bool {
     let _busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
-    let settings: Settings = store.load();
+    let settings: Settings = store.peek();
     if !settings.snapshots.auto {
-        return;
+        return false;
     }
     let Some(state) = read_desktop(store) else {
-        return;
+        return false;
     };
     let layouts = Layouts::new(store.clone());
+    let index = match layouts.index() {
+        Ok(index) => index,
+        Err(e) => {
+            log::warn!("instantanés : {e:#} (nouvel essai au prochain changement)");
+            return false;
+        }
+    };
     // Un bureau vide n'a rien à garder tant qu'aucun instantané n'existe.
-    if state.boxes.is_empty() && state.widgets.is_empty() && layouts.index().snapshots.is_empty() {
-        return;
+    if state.boxes.is_empty() && state.widgets.is_empty() && index.snapshots.is_empty() {
+        return false;
     }
     {
         let mut restored = RESTORED.lock().unwrap_or_else(|p| p.into_inner());
         if restored.take() == Some(fingerprint(&state)) {
-            return;
+            return false;
         }
     }
     match layouts.take(
@@ -164,9 +183,13 @@ fn auto_snapshot(store: &Store, bus: &EventBus) {
         Ok(Taken::New(meta)) => {
             log::info!("instantané automatique pris ({:?})", meta.kind);
             publish_changed(bus, false);
+            true
         }
-        Ok(Taken::Duplicate) => {}
-        Err(e) => log::warn!("instantané automatique impossible : {e:#}"),
+        Ok(Taken::Duplicate) => false,
+        Err(e) => {
+            log::warn!("instantané automatique impossible : {e:#}");
+            false
+        }
     }
 }
 
@@ -215,7 +238,7 @@ fn failed(e: anyhow::Error) -> String {
 pub(super) fn safety_snapshot(store: &Store, bus: &EventBus) -> Result<(), String> {
     let _busy = BUSY.lock().unwrap_or_else(|p| p.into_inner());
     let current = current_state(store)?;
-    let keep = store.load::<Settings>().snapshots.keep;
+    let keep = store.peek::<Settings>().snapshots.keep;
     let taken = Layouts::new(store.clone())
         .take(
             &current,
@@ -238,11 +261,12 @@ fn current_state(store: &Store) -> Result<DesktopState, String> {
 
 fn run(store: &Store, bus: &EventBus, action: &str, data: &Value) -> Result<Response, String> {
     let layouts = Layouts::new(store.clone());
-    let keep = store.load::<Settings>().snapshots.keep;
+    let keep = store.peek::<Settings>().snapshots.keep;
     let now = Timestamp::now();
     let named = match action {
         "list" => {
-            let index = serde_json::to_value(layouts.index()).map_err(|e| e.to_string())?;
+            let index = layouts.index().map_err(failed)?;
+            let index = serde_json::to_value(index).map_err(|e| e.to_string())?;
             return Ok(Response::Data { data: index });
         }
         "take" => {
@@ -267,7 +291,7 @@ fn run(store: &Store, bus: &EventBus, action: &str, data: &Value) -> Result<Resp
         }
         "restore_previous" => {
             let current = current_state(store)?;
-            let index = layouts.index();
+            let index = layouts.index().map_err(failed)?;
             let Some(previous) = index.previous(fingerprint(&current)) else {
                 return Err(t!("layouts.error_no_previous").to_owned());
             };

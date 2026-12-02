@@ -104,7 +104,9 @@ pub fn handle(action: &str) -> Response {
     let fail = || Response::Error {
         message: "fonds d'écran : pas de réponse".into(),
     };
-    const WAIT: Duration = Duration::from_secs(15);
+    // Moins que le délai des clients (`ipc::TIMEOUT`, 5 s) : une réponse tardive ne
+    // servirait à personne, et le fil de la connexion resterait bloqué pour rien.
+    const WAIT: Duration = Duration::from_secs(4);
     match action {
         "reload" => {
             let _ = tx.send(Msg::Reload);
@@ -213,8 +215,8 @@ struct Controller {
 
 impl Controller {
     fn new(store: Store, bus: EventBus) -> Self {
-        let settings = store.load::<Settings>().wallpaper;
-        let library = store.load();
+        let settings = store.peek::<Settings>().wallpaper;
+        let library = store.peek();
         Self {
             store,
             bus,
@@ -326,7 +328,7 @@ impl Controller {
     fn reload_settings(&mut self) {
         // Lecture impossible : réglages en cours gardés (pas de fonds désactivés par
         // erreur, ce qui rendrait le fond d'origine).
-        let Ok(settings) = self.store.load_checked::<Settings>() else {
+        let Ok(settings) = self.store.try_load::<Settings>() else {
             log::warn!("réglages des fonds non relus : réglages en cours gardés");
             return;
         };

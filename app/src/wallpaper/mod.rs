@@ -90,21 +90,44 @@ enum Msg {
     Quit,
 }
 
-pub fn run(store: Store) -> Result<()> {
-    let state = match ipc::request(
-        &store,
-        &Request::Module {
-            module: "wallpaper".into(),
-            action: "video_state".into(),
-            data: serde_json::Value::Null,
-        },
-    ) {
-        Ok(Response::Data { data }) => {
-            serde_json::from_value::<VideoState>(data).context("état du fond illisible")?
-        }
-        Ok(other) => bail!("réponse inattendue de l'agent : {other:?}"),
-        Err(e) => bail!("agent injoignable : {e:#}"),
+/// Pauses entre les demandes de l'état au démarrage (agent occupé : fond posé sur
+/// plusieurs écrans, image en ligne téléchargée…).
+const STATE_RETRIES: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+/// Demande l'état à l'agent ; réessaie quelques fois avant d'abandonner.
+fn request_state(store: &Store) -> Result<VideoState> {
+    let req = Request::Module {
+        module: "wallpaper".into(),
+        action: "video_state".into(),
+        data: serde_json::Value::Null,
     };
+    let mut pauses = STATE_RETRIES.iter();
+    loop {
+        let error = match ipc::request(store, &req) {
+            Ok(Response::Data { data }) => {
+                return serde_json::from_value::<VideoState>(data)
+                    .context("état du fond illisible");
+            }
+            Ok(Response::Error { message }) => anyhow::anyhow!("{message}"),
+            Ok(other) => bail!("réponse inattendue de l'agent : {other:?}"),
+            Err(e) => e.context("agent injoignable"),
+        };
+        match pauses.next() {
+            Some(pause) => {
+                log::warn!("état du fond : {error:#} ; nouvel essai");
+                std::thread::sleep(*pause);
+            }
+            None => return Err(error),
+        }
+    }
+}
+
+pub fn run(store: Store) -> Result<()> {
+    let state = request_state(&store)?;
 
     let mut builder = EventLoop::<Msg>::with_user_event();
     #[cfg(target_os = "macos")]

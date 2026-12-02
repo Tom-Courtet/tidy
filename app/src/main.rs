@@ -111,6 +111,9 @@ fn main() -> Result<()> {
         std::process::exit(2);
     };
     let store = Store::open_default()?;
+    // Avant tout le reste : en release, une panique arrête le processus sur-le-champ
+    // (`panic = "abort"`), sans laisser au fil des journaux le temps d'écrire.
+    logging::install_crash_hook(store.logs_dir(), role_name(role));
     let _log_guard = logging::init(&store, role_name(role));
     match role {
         Role::Agent { background } => {

@@ -8,10 +8,11 @@
 //!
 //! Le calcul est dans `tidy_core::organize` (pur, testé). Toute modification de l'état
 //! passe par [`route`] (un seul écrivain : le bureau), puis les icônes rangées sont
-//! resynchronisées (`crate::icons::sync`, Windows).
+//! resynchronisées (`crate::icons::sync`, Windows) : par le bureau s'il tourne, sinon
+//! par un seul fil de l'agent ([`sync_icons`]).
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -28,10 +29,6 @@ use crate::ipc::Response;
 
 /// Copie de l'état prise avant le tout premier rangement (dans le dossier de données).
 pub const BEFORE_ORGANIZE_FILE: &str = "desktop.before-organize.json";
-
-/// Délai laissé au processus du bureau pour appliquer et enregistrer les commandes
-/// avant de resynchroniser les icônes rangées.
-const DESKTOP_SAVE_DELAY: Duration = Duration::from_millis(1500);
 
 /// État partagé de l'agent (le bureau tourne-t-il ?), connu après [`start`].
 static SHARED: OnceLock<Arc<Mutex<Shared>>> = OnceLock::new();
@@ -202,7 +199,7 @@ fn try_apply_rules(
     // Lectures strictes : un état ou des réglages illisibles un instant ne doivent pas
     // devenir un bureau vide (démarrage rapide, réglages réécrits).
     let state: DesktopState = store.load_checked().map_err(|e| format!("{e:#}"))?;
-    let mut settings: Settings = store.load_checked().map_err(|e| format!("{e:#}"))?;
+    let settings: Settings = store.load_checked().map_err(|e| format!("{e:#}"))?;
     let scope = if all { Scope::All } else { Scope::Unassigned };
     let plan = organize::plan(
         &state,
@@ -219,9 +216,10 @@ fn try_apply_rules(
     }
     save_before_organize(store, &state)?;
     if let Some(organization) = plan.organization {
-        settings.organization = organization;
+        // Sous verrou, sur les réglages relus : un changement fait entre-temps par la
+        // fenêtre principale ou le bureau n'est pas écrasé.
         store
-            .save(&settings)
+            .update(|s: &mut Settings| s.organization = organization)
             .map_err(|e| t!("organize.settings_failed", error = format!("{e:#}")))?;
         bus.publish(Event::SettingsChanged);
         log::info!("rangement : boîtes par défaut créées (démarrage rapide)");
@@ -307,53 +305,102 @@ pub(super) fn send(
     if commands.is_empty() {
         return Ok(());
     }
-    let running = desktop_running();
     for command in commands {
         if let Response::Error { message } = route(store, bus, command) {
             return Err(message);
         }
     }
-    sync_icons(store, running);
+    sync_icons(store);
     Ok(())
 }
 
-/// Le superviseur a-t-il renoncé au bureau (trop d'arrêts) ?
-fn desktop_gave_up() -> bool {
+/// Le superviseur attend-il pour relancer le bureau (arrêts répétés) ? Les icônes
+/// rangées ont alors été rendues.
+fn desktop_restart_pending() -> bool {
     SHARED
         .get()
-        .is_some_and(|s| s.lock().is_ok_and(|s| s.gave_up))
+        .is_some_and(|s| s.lock().is_ok_and(|s| s.restart_pending))
 }
 
-/// Icônes rangées masquées, les autres rendues (Windows). À part : l'Explorateur peut
-/// répondre lentement, et le bureau doit d'abord avoir enregistré l'état. Rien après
-/// l'abandon du bureau par le superviseur : les icônes rendues resteraient sinon
+/// Demandes de resynchronisation regroupées : un seul fil les traite, une à la fois,
+/// et toutes celles arrivées entre-temps n'en font qu'une.
+struct Coalescer {
+    pending: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Coalescer {
+    const fn new() -> Self {
+        Self {
+            pending: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn request(&self) {
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.wake.notify_one();
+    }
+
+    /// Attend une demande (au plus `timeout`), puis toutes celles qui arrivent pendant
+    /// `group`. `true` : au moins une demande, à traiter une fois.
+    fn wait(&self, timeout: Duration, group: Duration) -> bool {
+        let guard = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, timeout, |pending| !*pending)
+            .unwrap_or_else(|p| p.into_inner());
+        if !*guard {
+            return false;
+        }
+        drop(guard);
+        std::thread::sleep(group);
+        std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+}
+
+/// Resynchronisations demandées par l'agent quand le bureau ne tourne pas.
+static ICON_SYNC: Coalescer = Coalescer::new();
+/// Regroupement des demandes rapprochées (plusieurs envois d'une même rafale).
+const ICON_SYNC_GROUP: Duration = Duration::from_millis(500);
+
+/// Icônes rangées masquées, les autres rendues (Windows). Quand le bureau tourne, rien
+/// ici : il resynchronise lui-même après chaque commande qu'il applique (le faire
+/// aussi depuis l'agent relirait l'Explorateur en double). Sinon, un seul fil, qui
+/// regroupe les demandes : l'Explorateur peut répondre lentement. Rien pendant que le
+/// superviseur attend pour relancer le bureau : les icônes rendues resteraient sinon
 /// masquées sans boîte pour les montrer.
-fn sync_icons(store: &Store, desktop_running: bool) {
+fn sync_icons(store: &Store) {
     // Jamais pendant les tests : ce serait le vrai bureau de la machine.
-    if cfg!(test) {
+    if cfg!(test) || desktop_running() {
         return;
     }
-    let store = store.clone();
-    std::thread::spawn(move || {
-        if desktop_running {
-            // Commandes en attente du démarrage du bureau : attendre qu'il les reçoive.
-            let deadline = std::time::Instant::now() + READY_FALLBACK;
-            while std::time::Instant::now() < deadline
-                && SHARED.get().is_some_and(|s| {
-                    s.lock()
-                        .is_ok_and(|s| s.desktop_running && !s.pending.is_empty())
-                })
-            {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            std::thread::sleep(DESKTOP_SAVE_DELAY);
+    static WORKER: std::sync::Once = std::sync::Once::new();
+    WORKER.call_once(|| {
+        let store = store.clone();
+        let spawned = std::thread::Builder::new()
+            .name("icônes-rangées".into())
+            .spawn(move || {
+                loop {
+                    if !ICON_SYNC.wait(Duration::from_secs(3600), ICON_SYNC_GROUP) {
+                        continue;
+                    }
+                    // Le bureau a pu démarrer entre-temps : il s'en charge.
+                    if desktop_running() {
+                        continue;
+                    }
+                    if desktop_restart_pending() {
+                        log::debug!("icônes rangées : bureau en attente, rien n'est masqué");
+                        continue;
+                    }
+                    crate::icons::log_report(crate::icons::sync(&store, &[]), true);
+                }
+            });
+        if let Err(e) = spawned {
+            log::error!("fil des icônes rangées : {e}");
         }
-        if desktop_gave_up() {
-            log::debug!("icônes rangées : bureau abandonné, rien n'est masqué");
-            return;
-        }
-        crate::icons::log_report(crate::icons::sync(&store, &[]), true);
     });
+    ICON_SYNC.request();
 }
 
 /// Garde-fou de la surveillance : un seul rangement à la fois.
@@ -411,6 +458,29 @@ mod tests {
         route_with(Some(&shared), &store, &bus, unassigned(&["c"]));
         assert_eq!(published(&events), [unassigned(&["c"])]);
         assert!(!data.path().join("desktop.json").exists());
+    }
+
+    /// Plusieurs demandes rapprochées : une seule resynchronisation.
+    #[test]
+    fn icon_sync_requests_are_grouped() {
+        let c = Coalescer::new();
+        assert!(!c.wait(Duration::from_millis(10), Duration::ZERO));
+        for _ in 0..5 {
+            c.request();
+        }
+        assert!(c.wait(Duration::from_millis(10), Duration::from_millis(5)));
+        assert!(!c.wait(Duration::from_millis(10), Duration::ZERO));
+        // Une demande arrivée pendant le regroupement compte dans le même tour.
+        let c = std::sync::Arc::new(c);
+        c.request();
+        let late = std::sync::Arc::clone(&c);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            late.request();
+        });
+        assert!(c.wait(Duration::from_millis(10), Duration::from_millis(100)));
+        t.join().unwrap();
+        assert!(!c.wait(Duration::from_millis(10), Duration::ZERO));
     }
 
     /// Bureau mort avant d'être prêt : les commandes en attente vont au fichier.
@@ -482,7 +552,7 @@ mod tests {
         assert_eq!(store.load::<DesktopState>(), before);
         // L'état rangé a été gardé dans un instantané de sécurité.
         let layouts = tidy_core::layouts::Layouts::new(store.clone());
-        let snapshots = layouts.index().snapshots;
+        let snapshots = layouts.index().unwrap().snapshots;
         assert_eq!(snapshots.len(), 1);
         assert_eq!(
             tidy_core::layouts::load_state(&store, snapshots[0].id)

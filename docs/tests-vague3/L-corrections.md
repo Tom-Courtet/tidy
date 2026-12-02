@@ -140,3 +140,26 @@ Journaux : `<données>\logs\`.
 - [ ] Désinstaller : les deux entrées disparaissent du menu.
 - [ ] Glisser la Corbeille du bureau sur une boîte, même juste après l'avoir cliquée pour la première fois : elle entre dans la boîte et quitte le bureau. Sinon, joindre les lignes « icônes glissées depuis le bureau » et « éléments système lâchés » du journal.
 - [ ] Tracer un rectangle sur le vide du bureau qui finit sur une boîte : pas de Corbeille ajoutée par erreur ; la proposition « créer une boîte » reste comme avant.
+
+## Stabilité de l'agent
+
+Journaux : `%APPDATA%\Tidy\data\logs\` (ou le dossier de données affiché dans le diagnostic). Joindre aussi tout fichier `crash-*.txt` qui y apparaît.
+
+- [ ] OneDrive en pause, puis reprise (bureau dans OneDrive) : aucun élément ne quitte sa boîte ni ne réapparaît dans une autre ; pas de rafale de « icônes rangées » ni d'instantanés dans le journal.
+- [ ] Fichier « en ligne seulement » (nuage) : le mettre en « Libérer de l'espace » puis le rouvrir : il reste dans sa boîte. Raccourci `.lnk` ou `.url` en ligne seulement : le bureau ne le télécharge pas (pas d'icône de synchronisation qui tourne) et il garde sa boîte.
+- [ ] Enregistrer un document Word ou Excel posé sur le bureau et rangé dans une boîte (Ctrl + S, plusieurs fois) : il reste dans sa boîte, à sa place.
+- [ ] Supprimer un fichier rangé (Corbeille de Windows), puis le restaurer : il revient dans sa boîte d'origine.
+- [ ] Renommer un fichier rangé : il garde sa boîte et sa place.
+- [ ] Laisser Tidy tourner une heure en travaillant normalement : le journal de l'agent ne montre pas « instantané automatique pris » toutes les quelques secondes (au plus un par minute, et seulement quand une boîte bouge, change de nom, d'apparence ou d'onglets) ; enrouler ou dérouler une boîte n'en crée pas.
+- [ ] Message répété dans le journal : une seule ligne, puis « (message précédent répété N fois) ».
+- [ ] VPN coupé puis rebranché (bureau ou raccourcis sur un partage réseau) : Tidy reste réactif ; si l'agent n'arrive plus à accepter une connexion, au plus un message toutes les 10 s (« connexion impossible à accepter »), et tout repart au retour du réseau.
+- [ ] Tuer l'agent (Gestionnaire des tâches, `tidy.exe` le plus ancien) : le bureau rend les icônes et s'arrête ; relancer Tidy : les boîtes et les icônes rangées reviennent comme avant.
+- [ ] Tuer le processus du bureau (`tidy.exe --desktop`) 4 fois de suite : les icônes rangées reviennent sur le bureau de Windows pendant l'attente, puis les boîtes reviennent seules après 5 s, 30 s, 2 min, puis 5 min (journal : « relance du bureau dans … s »). Tidy n'abandonne jamais.
+- [ ] Pendant l'une de ces attentes, débrancher ou rebrancher un écran : les boîtes reviennent aussitôt (« écrans changés : relance du bureau sans attendre »).
+- [ ] Pendant une attente, changer le mode du bureau dans les Options (ou désactiver puis réactiver les boîtes) : relance immédiate.
+- [ ] Fermer la session Windows avec Tidy lancé, puis la rouvrir : Tidy démarre, les icônes rangées sont de nouveau masquées et les boîtes en place, aucune icône perdue hors de l'écran (sinon : `tidy --restore-desktop` et joindre le journal).
+- [ ] Ouverture de session avec les 3 écrans : Tidy démarre même si OneDrive ou les écrans ne sont pas encore prêts (journal : éventuellement « surveillance du bureau interrompue … nouvel essai », puis « surveillance du bureau : … »).
+- [ ] Déplacer puis remettre le dossier Bureau (ou couper OneDrive le temps de le relancer) : la surveillance reprend seule (journal : « nouvel essai dans … s »), les nouveaux fichiers sont de nouveau rangés.
+- [ ] Changer un réglage dans la fenêtre principale pendant que « Ranger ici » est utilisé sur une boîte : aucun des deux changements n'est perdu.
+- [ ] Fond d'écran vidéo : au démarrage de session, le lecteur démarre (pas d'arrêt « pas de réponse » dans le journal ; au pire « état du fond : … nouvel essai »).
+- [ ] Le dossier de données ne garde pas de fichiers `*.tmp-*` de plus d'une heure, ni plus de 3 copies `*.bad-*` par fichier ; `logs\` garde au plus 14 jours et 10 rapports `crash-*.txt`.
