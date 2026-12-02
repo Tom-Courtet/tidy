@@ -402,21 +402,54 @@ fn on_icon_release(start: POINT, end: POINT) {
     });
 }
 
+/// Clic vu par le crochet, traité à part.
+enum Click {
+    /// Appui : (heure en ms, position en pixels physiques).
+    Press(u32, POINT),
+    /// Relâchement, à cette position.
+    Release(POINT),
+}
+
+/// Fil qui traite les clics vus par le crochet. Le crochet lui-même ne fait que les
+/// lui passer : Windows attend sa réponse avant de livrer **chaque** clic de la
+/// session, et tout travail de plus (créer un fil, attendre un verrou du système
+/// pendant qu'une extension de l'Explorateur se charge) retiendrait tous les clics.
+static CLICKS: OnceLock<std::sync::mpsc::Sender<Click>> = OnceLock::new();
+
+fn click_worker(rx: std::sync::mpsc::Receiver<Click>) {
+    for click in rx {
+        match click {
+            Click::Press(time, pt) => {
+                // SAFETY: point reçu du système ; renvoie une fenêtre ou nul.
+                let on_desktop = is_desktop(unsafe { WindowFromPoint(pt) });
+                on_double_click_press(on_desktop, (time, pt));
+                on_drag_press(on_desktop, pt);
+            }
+            Click::Release(pt) => {
+                if watching_release() {
+                    on_drag_release(pt);
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam as u32;
-    if code >= 0 && lparam != 0 && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) {
+    if code >= 0
+        && lparam != 0
+        && (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP)
+        && let Some(clicks) = CLICKS.get()
+    {
         // SAFETY: pour WH_MOUSE_LL, `lparam` pointe sur une MSLLHOOKSTRUCT valide pendant
         // l'appel.
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if msg == WM_LBUTTONDOWN {
-            // SAFETY: point reçu du système ; renvoie une fenêtre ou nul.
-            let target = unsafe { WindowFromPoint(info.pt) };
-            let on_desktop = is_desktop(target);
-            on_double_click_press(on_desktop, (info.time, info.pt));
-            on_drag_press(on_desktop, info.pt);
-        } else if watching_release() {
-            on_drag_release(info.pt);
-        }
+        let click = if msg == WM_LBUTTONDOWN {
+            Click::Press(info.time, info.pt)
+        } else {
+            Click::Release(info.pt)
+        };
+        let _ = clicks.send(click);
     }
     // SAFETY: on passe le relais au crochet suivant, avec les mêmes arguments.
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
@@ -446,6 +479,14 @@ pub fn unhook() {
 fn install_hook() -> bool {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     *INSTALLED.get_or_init(|| {
+        let (clicks, pending) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("tidy-clics-du-bureau".into())
+            .spawn(move || click_worker(pending));
+        if worker.is_err() || CLICKS.set(clicks).is_err() {
+            log::warn!("fil des clics du bureau impossible à lancer");
+            return false;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("tidy-crochet-souris".into())

@@ -114,3 +114,6 @@ Journaux : `<données>\logs\`.
 - [ ] Bureau avec beaucoup d'icônes : le bureau de Windows ne rame pas toutes les 5 secondes (clic droit, sélection au rectangle).
 - [ ] Journal : pas de ligne « l'Explorateur a mis … ms à répondre » ; s'il y en a, la joindre.
 - [ ] Mesure (si ça rame encore) : dans une invite de commandes, `set TIDY_FRAME_STATS=1`, puis lancer `tidy.exe` depuis cette invite ; joindre les lignes « images : … par seconde » du journal. Puis même chose avec `set TIDY_VSYNC=1` en plus, pour comparer.
+- [ ] Glisser des éléments d'une boîte dans tous les sens (vers le bureau, une autre boîte, l'Explorateur, en lâchant pendant qu'une boîte bouge…) : après le lâcher, le clic marche partout, barre des tâches comprise, sans appuyer sur Échap.
+- [ ] Si les clics se bloquent malgré tout : appuyer sur Échap (ça débloque-t-il ?), puis joindre le journal (lignes « glisser-déposer … »).
+- [ ] Double-clic sur le bureau vide (masquer), rectangle tracé sur le bureau (créer une boîte), icône du bureau lâchée sur une boîte : tout marche comme avant.

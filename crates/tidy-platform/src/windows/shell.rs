@@ -39,15 +39,17 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, ReleaseDC, ScreenToClient,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_LBUTTON, VK_RBUTTON, VK_SHIFT,
+};
 use windows_sys::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SHDefExtractIconW, SetWindowSubclass,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetIconInfo, HICON, ICONINFO,
-    PostMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM, WM_MENUCHAR,
-    WM_NULL,
+    CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetIconInfo, GetSystemMetrics, HICON,
+    ICONINFO, PostMessageW, SM_SWAPBUTTON, SW_SHOWNORMAL, SetForegroundWindow, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_DRAWITEM, WM_INITMENUPOPUP, WM_LBUTTONUP, WM_MEASUREITEM,
+    WM_MENUCHAR, WM_NULL,
 };
 
 use super::icons::{Pidl, com_init};
@@ -614,12 +616,36 @@ struct DropSource {
     on_desktop: Rc<Cell<Option<windows_sys::Win32::Foundation::POINT>>>,
 }
 
+/// Le bouton principal de la souris est-il **physiquement** enfoncé ? L'état vu par
+/// les messages peut rester « enfoncé » si une autre boucle (déplacement ou
+/// redimensionnement d'une fenêtre par le système) a avalé le relâchement.
+fn primary_button_down() -> bool {
+    // SAFETY: lectures d'état du système, sans pointeur.
+    unsafe {
+        // Boutons inversés (gaucher) : le bouton principal est le droit physique.
+        let key = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        GetAsyncKeyState(i32::from(key)) as u16 & 0x8000 != 0
+    }
+}
+
 impl IDropSource_Impl for DropSource_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
         if escape.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
         if keys.contains(MK_LBUTTON) {
+            // Bouton relâché sans que le glisser l'ait vu : sans ce garde-fou, le
+            // glisser garderait toute la souris (plus aucun clic, même sur la barre des
+            // tâches) jusqu'à Échap. Annulé plutôt que déposé : rien n'est déplacé là
+            // où l'utilisateur n'a pas lâché.
+            if !primary_button_down() {
+                log::info!("glisser-déposer : bouton relâché sans être vu, glisser annulé");
+                return DRAGDROP_S_CANCEL;
+            }
             return S_OK;
         }
         if self.from_desktop {
@@ -660,6 +686,14 @@ pub fn start_drag(window_title: &str, paths: &[PathBuf]) -> Result<FileDragEnd> 
     }
     let _ole = Ole::init()?;
     let hwnd = owner(window_title)?;
+    // Bouton déjà relâché (glisser décidé trop tard, ou relâchement avalé par une autre
+    // boucle) : ne pas lancer la boucle du glisser, qui prendrait toute la souris. La
+    // fenêtre apprend quand même le relâchement.
+    if !primary_button_down() {
+        log::info!("glisser-déposer non lancé : bouton déjà relâché");
+        release_button(hwnd.0);
+        return Ok(FileDragEnd::Done);
+    }
     let pidls = pidls(paths)?;
     let data = data_object(&pidls)?;
     let on_desktop = Rc::new(Cell::new(None));
