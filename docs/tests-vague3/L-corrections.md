@@ -125,3 +125,10 @@ Journaux : `<données>\logs\`.
 - [ ] Si une ouverture traîne : ligne « Windows a mis … ms » dans le journal du bureau ; la joindre avec le nom du raccourci.
 - [ ] Raccourci dont le « Démarrer dans » est un lecteur ou partage réseau (`H:\`, `%HOMEDRIVE%%HOMEPATH%`, `\\serveur\…`), VPN branché puis débranché : il s'ouvre dans les deux cas ; journal : éventuellement « … dossier de travail refusée … nouvel essai sans ».
 - [ ] Raccourci cassé (cible supprimée) : message « ouverture impossible » sur la boîte.
+
+## Hauteur des boîtes
+
+- [ ] Boîte en grille, réduite à une ligne avec 3 icônes : pas de ligne vide en dessous, pas de barre de défilement (à 100 % et à 125 % ou 150 %).
+- [ ] Même chose avec 2 et 3 lignes.
+- [ ] Glisser un élément dans cette boîte : une ligne de dépôt apparaît en dessous pendant le glisser, puis disparaît.
+- [ ] Glisser un fichier depuis l'Explorateur sur la boîte : même chose.

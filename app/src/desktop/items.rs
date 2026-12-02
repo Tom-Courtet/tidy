@@ -517,6 +517,32 @@ fn section_title(ui: &mut Ui, label: &str, width: f32) {
     );
 }
 
+/// Écart d'arrondi toléré entre le contenu et la hauteur visible : la boîte prend des
+/// lignes entières, mais en pixels de l'écran (125 %, 150 %…) il peut manquer un pixel,
+/// qui ferait apparaître une barre de défilement pour rien.
+const ROUNDING_SLACK: f32 = 2.0;
+
+/// Hauteur de la grille : `used` lignes occupées, de hauteur `cell_h`, dans
+/// `visible_h`. En grille libre, elle remplit la hauteur visible (on dépose sur
+/// n'importe quelle case) et ajoute une ligne vide pendant un glisser, pour déposer
+/// sous la dernière ligne ; jamais sinon, sans quoi une boîte d'une ligne aurait une
+/// barre de défilement.
+fn grid_height(used: usize, cell_h: f32, visible_h: f32, free: bool, dragging: bool) -> f32 {
+    let mut rows = used;
+    if free {
+        if dragging {
+            rows += 1;
+        }
+        rows = rows.max(((visible_h + ROUNDING_SLACK) / cell_h).floor() as usize);
+    }
+    let height = rows as f32 * cell_h;
+    if height > visible_h && height - visible_h <= ROUNDING_SLACK {
+        visible_h
+    } else {
+        height
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn grid(
     ui: &mut Ui,
@@ -537,13 +563,17 @@ fn grid(
             .map(|i| Cell::new((i % m.columns) as u32, (i / m.columns) as u32))
             .collect(),
     };
-    let mut rows = grid::rows(&cells) as usize;
-    if v.free.is_some() {
-        // Une ligne vide de plus, et au moins la hauteur visible : on peut déposer sur
-        // n'importe quelle case.
-        rows = (rows + 1).max((visible_h / m.cell.y).floor() as usize);
-    }
-    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * m.cell.y), Sense::hover());
+    // Un glisser en cours (dans Tidy, ou depuis l'Explorateur) : une ligne de dépôt.
+    let dragging =
+        ui.ctx().dragged_id().is_some() || ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    let height = grid_height(
+        grid::rows(&cells) as usize,
+        m.cell.y,
+        visible_h,
+        v.free.is_some(),
+        dragging,
+    );
+    let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let geom = GridGeom {
         origin: area.min,
         cell: m.cell,
@@ -967,6 +997,25 @@ fn keyboard(ui: &Ui, v: &ItemsView, st: &mut ItemsState, order: &[String], out: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_one_row_box_has_no_extra_row() {
+        let cell = grid_cell(35.0).y;
+        // Boîte d'une ligne, trois icônes : pas de ligne vide, donc pas de défilement.
+        assert_eq!(grid_height(1, cell, cell, true, false), cell);
+        assert_eq!(grid_height(1, cell, cell, false, false), cell);
+        // Un pixel de moins (arrondi à 125 %) : toujours pas de barre.
+        assert_eq!(grid_height(1, cell, cell - 1.0, true, false), cell - 1.0);
+        // Pendant un glisser : une ligne de dépôt sous la dernière.
+        assert_eq!(grid_height(1, cell, cell, true, true), 2.0 * cell);
+        // Grille libre plus haute que son contenu : elle remplit la hauteur.
+        assert_eq!(
+            grid_height(1, cell, 3.0 * cell + 5.0, true, false),
+            3.0 * cell
+        );
+        // Vraiment trop d'éléments : la barre de défilement reste.
+        assert_eq!(grid_height(3, cell, 2.0 * cell, false, false), 3.0 * cell);
+    }
     use tidy_core::model::ItemRef;
 
     fn info(name: &str, size: u64, modified: Option<&str>) -> ItemInfo {
