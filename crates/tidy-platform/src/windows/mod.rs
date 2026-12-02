@@ -37,9 +37,10 @@ use tidy_core::geometry::{Point, Rect};
 use tidy_core::screen::Screen;
 use windows_sys::Win32::Foundation::{HWND, LPARAM};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNORMAL, SetForegroundWindow,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    SW_SHOWNORMAL, SetForegroundWindow,
 };
 use windows_sys::core::BOOL;
 
@@ -172,24 +173,38 @@ impl DesktopPlatform for WindowsPlatform {
         let dir = shell::working_dir(path);
         let dir = dir.map(|d| wide(&d.to_string_lossy()));
         let dir_ptr = dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr());
-        // SAFETY: chaînes terminées par un zéro, vivantes pendant l'appel (dossier :
-        // nul ou `dir`) ; pas de fenêtre parente.
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                std::ptr::null(),
-                dir_ptr,
-                SW_SHOWNORMAL,
-            )
+        // Le Shell s'appuie sur COM (extensions, raccourcis) : ce fil peut être neuf.
+        icons::com_init();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            // Attendre la fin du lancement : l'appelant peut être un fil éphémère.
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpDirectory: dir_ptr,
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
         };
-        // Valeur > 32 : réussite (convention de ShellExecute).
-        if result as isize <= 32 {
-            bail!(
-                "ouverture de {} impossible (code {})",
+        let started = std::time::Instant::now();
+        // SAFETY: l'appli lancée peut passer au premier plan (Tidy a reçu le clic) ;
+        // simple autorisation, sans pointeur.
+        unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+        // SAFETY: structure initialisée ci-dessus ; ses chaînes, terminées par un zéro,
+        // vivent jusqu'à la fin de l'appel (dossier : nul ou `dir`).
+        let ok = unsafe { ShellExecuteExW(&mut info) } != 0;
+        let took = started.elapsed();
+        if took >= std::time::Duration::from_secs(2) {
+            log::warn!(
+                "ouverture de {} : Windows a mis {} ms (réseau, VPN, contrôle de sécurité ?)",
                 path.display(),
-                result as isize
+                took.as_millis()
+            );
+        }
+        if !ok {
+            bail!(
+                "ouverture de {} impossible ({})",
+                path.display(),
+                std::io::Error::last_os_error()
             );
         }
         Ok(())

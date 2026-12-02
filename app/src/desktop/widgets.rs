@@ -22,7 +22,7 @@
 //!   après la dernière modification.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use egui::viewport::ResizeDirection;
@@ -578,12 +578,12 @@ impl WidgetHost {
         hidden: bool,
         edits: &mut Edits,
     ) {
-        let platform = tidy_platform::current();
         match action {
             WidgetAction::Open(target) => {
-                if let Err(e) = platform.open(Path::new(&target)) {
-                    log::warn!("widget {} : ouverture de {target} : {e:#}", inst.kind);
-                }
+                let kind = inst.kind.clone();
+                super::open_later(PathBuf::from(&target), move |e| {
+                    log::warn!("widget {kind} : ouverture de {target} : {e}");
+                });
             }
             WidgetAction::Notify { title, body } => {
                 self.notify(&title, &body, true);

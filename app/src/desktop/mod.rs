@@ -245,6 +245,9 @@ struct Channels {
     /// crochet souris du système).
     trashed: Receiver<Trashed>,
     trashed_tx: Sender<Trashed>,
+    /// Ouvertures échouées (faites sur un autre fil) : boîte, nom.
+    open_failed: Receiver<(BoxId, String)>,
+    open_failed_tx: Sender<(BoxId, String)>,
 }
 
 /// Mise à la corbeille finie : boîte, noms, résultat.
@@ -291,6 +294,7 @@ impl Channels {
         let hotkeys = hotkeys::BoxHotkeys::new(hot_tx, move || wake.request_repaint());
         let (reply_tx, replies) = mpsc::channel();
         let (trashed_tx, trashed) = mpsc::channel();
+        let (open_failed_tx, open_failed) = mpsc::channel();
         Self {
             drawn,
             icon_drops,
@@ -301,6 +305,8 @@ impl Channels {
             reply_tx,
             trashed,
             trashed_tx,
+            open_failed,
+            open_failed_tx,
         }
     }
 }
@@ -314,6 +320,23 @@ const ICON_CHECK: Duration = Duration::from_secs(5);
 /// successifs : l'Explorateur peut alors remettre à l'écran les icônes rangées, juste
 /// après le lâcher ou un peu plus tard.
 const ICON_MOVE_CHECKS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1200)];
+
+/// Ouvre `path` sur un fil à part : sous Windows, l'ouverture d'un raccourci vers le
+/// réseau peut attendre plusieurs secondes (contrôle de sécurité, proxy, VPN) ; sur le
+/// fil de l'interface, les boîtes resteraient figées et sourdes aux clics pendant ce
+/// temps. `on_error` reçoit l'erreur, sur ce fil.
+pub(super) fn open_later(path: PathBuf, on_error: impl FnOnce(String) + Send + 'static) {
+    let spawned = std::thread::Builder::new()
+        .name("tidy-ouverture".into())
+        .spawn(move || {
+            if let Err(e) = tidy_platform::current().open(&path) {
+                on_error(format!("{e:#}"));
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("fil d'ouverture : {e}");
+    }
+}
 
 /// Masque les icônes rangées (Windows) sur un fil à part, une demande à la fois : les
 /// demandes rapprochées n'en font qu'une. Sans demande, vérifie toutes les
@@ -844,6 +867,11 @@ impl Desktop {
             }
             changed = true;
         }
+        // Ouvertures échouées.
+        while let Ok((b, name)) = self.channels.open_failed.try_recv() {
+            self.notice(b, t!("box.open_failed", name = name));
+            changed = true;
+        }
         // Rectangle tracé sur le bureau.
         while let Ok(rect) = self.channels.drawn.try_recv() {
             if rect.width >= 24.0 && rect.height >= 24.0 {
@@ -1234,10 +1262,13 @@ impl Desktop {
             Action::Open { b, names } => {
                 let Some(dir) = self.dir_of(b) else { return };
                 for name in names {
-                    if let Err(e) = platform.open(&dir.join(&name)) {
-                        log::warn!("ouverture de {name} : {e:#}");
-                        self.notice(b, t!("box.open_failed", name = name));
-                    }
+                    let tx = self.channels.open_failed_tx.clone();
+                    let ctx = self.ctx.clone();
+                    open_later(dir.join(&name), move |e| {
+                        log::warn!("ouverture de {name} : {e}");
+                        let _ = tx.send((b, name));
+                        ctx.request_repaint();
+                    });
                 }
             }
             Action::ItemMenu { b, names } => {

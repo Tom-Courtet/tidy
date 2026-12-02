@@ -117,3 +117,10 @@ Journaux : `<données>\logs\`.
 - [ ] Glisser des éléments d'une boîte dans tous les sens (vers le bureau, une autre boîte, l'Explorateur, en lâchant pendant qu'une boîte bouge…) : après le lâcher, le clic marche partout, barre des tâches comprise, sans appuyer sur Échap.
 - [ ] Si les clics se bloquent malgré tout : appuyer sur Échap (ça débloque-t-il ?), puis joindre le journal (lignes « glisser-déposer … »).
 - [ ] Double-clic sur le bureau vide (masquer), rectangle tracé sur le bureau (créer une boîte), icône du bureau lâchée sur une boîte : tout marche comme avant.
+
+## Ouverture des éléments (VPN)
+
+- [ ] VPN branché : double-clic sur des raccourcis d'une boîte (applis locales, raccourcis vers un partage réseau, `.bat`) : chacun s'ouvre, et les boîtes restent réactives pendant que Windows lance l'appli.
+- [ ] L'appli ouverte passe devant les autres fenêtres.
+- [ ] Si une ouverture traîne : ligne « Windows a mis … ms » dans le journal du bureau ; la joindre avec le nom du raccourci.
+- [ ] Raccourci cassé (cible supprimée) : message « ouverture impossible » sur la boîte.
