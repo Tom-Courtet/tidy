@@ -69,6 +69,12 @@ pub trait DesktopIcons {
     fn spot_at(&self, _at: Point, _index: usize) -> Option<IconPos> {
         None
     }
+    /// L'élément existe-t-il encore ? Une icône dont le fichier vient d'être supprimé
+    /// peut rester un instant dans la vue du bureau : la ramener à l'écran y laisserait
+    /// une icône fantôme.
+    fn exists(&self, _path: &Path) -> bool {
+        true
+    }
 }
 
 /// Journal des positions d'origine (`icon-stash.json`).
@@ -165,13 +171,15 @@ pub fn sync(store: &Store, icons: &dyn DesktopIcons, boxed: &[PathBuf]) -> Resul
         ..SyncReport::default()
     };
 
-    // 1. Rendre ce qui n'est plus rangé (ou plus sur le bureau).
+    // 1. Rendre ce qui n'est plus rangé (ou plus sur le bureau). Un élément supprimé
+    // (mis à la corbeille depuis une boîte) est seulement oublié : l'Explorateur ne l'a
+    // peut-être pas encore retiré de sa vue, et le ramener le ferait réapparaître.
     let mut back = Vec::new();
     stash.original.retain(|path, original| {
         if boxed.iter().any(|b| same(b, path)) {
             return true;
         }
-        if find(&current, path).is_some() {
+        if find(&current, path).is_some() && icons.exists(path) {
             back.push((path.clone(), *original));
         }
         false
@@ -383,6 +391,8 @@ mod tests {
         refuse_negative_with_snap: bool,
         /// Refuse toute position hors de l'écran.
         refuse_offscreen: bool,
+        /// Fichiers supprimés que la vue montre encore.
+        gone: RefCell<Vec<PathBuf>>,
     }
 
     impl Fake {
@@ -440,6 +450,9 @@ mod tests {
             *self.snap.borrow_mut() = on;
             Ok(())
         }
+        fn exists(&self, path: &Path) -> bool {
+            !self.gone.borrow().iter().any(|p| same(p, path))
+        }
     }
 
     fn store() -> (tempfile::TempDir, Store) {
@@ -462,6 +475,27 @@ mod tests {
             std::fs::read_to_string(store.path_of::<IconStash>()).unwrap(),
             "{ abîmé"
         );
+    }
+
+    #[test]
+    fn a_deleted_item_is_forgotten_not_brought_back() {
+        let (_dir, store) = store();
+        let fake = Fake::with(&[(r"C:\Bureau\Dossier", 10, 20), (r"C:\Bureau\b.txt", 30, 40)]);
+        let boxed = [
+            PathBuf::from(r"C:\Bureau\Dossier"),
+            PathBuf::from(r"C:\Bureau\b.txt"),
+        ];
+        sync(&store, &fake, &boxed).unwrap();
+        // Mis à la corbeille depuis la boîte : plus rangé, mais encore dans la vue.
+        fake.gone
+            .borrow_mut()
+            .push(PathBuf::from(r"C:\Bureau\Dossier"));
+        let report = sync(&store, &fake, &boxed[1..]).unwrap();
+        assert_eq!(report.restored, 0);
+        assert!(fake.pos(r"C:\Bureau\Dossier").is_offscreen());
+        let stash: IconStash = store.load();
+        assert_eq!(stash.original.len(), 1);
+        assert!(stash.original.contains_key(Path::new(r"C:\Bureau\b.txt")));
     }
 
     #[test]

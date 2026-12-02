@@ -162,6 +162,11 @@ impl DesktopIcons for ExplorerIcons {
         Ok(())
     }
 
+    fn exists(&self, path: &std::path::Path) -> bool {
+        // Élément système (Corbeille, Ce PC…) : toujours là.
+        path.to_string_lossy().starts_with("::{") || path.symlink_metadata().is_ok()
+    }
+
     fn auto_arrange(&self) -> Result<bool> {
         let view: IFolderView2 = folder_view()?.cast()?;
         // SAFETY: lecture des options de la vue.

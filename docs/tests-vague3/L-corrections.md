@@ -100,3 +100,9 @@ Journaux : `<données>\logs\`.
 - [ ] Ce doublon dans une boîte : son nom s'affiche sans préfixe, son logo est le bon, il s'ouvre ; le remettre sur le bureau le fait réapparaître.
 - [ ] Raccourci vers un `.bat` (avec et sans « Démarrer dans ») rangé dans une boîte : double-clic, le script tourne comme depuis le bureau (il trouve ses fichiers à côté de lui).
 - [ ] Un `.bat` posé directement sur le bureau, rangé dans une boîte : il s'ouvre et part de son dossier.
+
+## Suppression depuis une boîte
+
+- [ ] Mettre un dossier d'une boîte à la corbeille (touche Suppr ou menu de Tidy) : il quitte la boîte et **ne réapparaît pas** sur le bureau de Windows ; il est dans la Corbeille.
+- [ ] Même chose avec « Supprimer » du menu clic droit de Windows dans la boîte.
+- [ ] Restaurer ce dossier depuis la Corbeille : il revient sur le bureau (ou dans sa boîte s'il y était encore noté).
