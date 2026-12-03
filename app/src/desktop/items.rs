@@ -842,7 +842,7 @@ fn paint_icon(ui: &Ui, rect: Rect, info: &ItemInfo, path: &Path, icons: &mut Ico
     let px = (rect.width() * ui.ctx().pixels_per_point()).round() as u32;
     let thumbnail = matches!(info.category, Category::Image | Category::Video);
     let painter = ui.painter();
-    if let Some(texture) = icons.get(path, px, thumbnail) {
+    if let Some(texture) = icons.get(path, px, thumbnail, info.modified) {
         painter.image(
             texture,
             rect,

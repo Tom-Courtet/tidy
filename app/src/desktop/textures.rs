@@ -4,9 +4,12 @@
 //! à part (le système peut être lent, surtout pour les miniatures), puis chargées en
 //! texture au passage suivant. Le cache est borné : les icônes les moins récemment
 //! affichées sont libérées, et toutes celles qu'on n'a pas vues depuis un moment aussi
-//! (boîte enroulée, élément parti). Sans icône système, l'appelant dessine un repli
-//! (icône Lucide de la catégorie) ; le système est redemandé un peu plus tard, au plus
-//! [`MAX_TRIES`] fois en tout (fichier pas encore téléchargé, Explorateur occupé…).
+//! (boîte enroulée, élément parti). Ce délai ne compte que le temps où le bureau se
+//! redessine : une heure passée sur une autre fenêtre ne vide pas le cache. Sans icône
+//! système, l'appelant dessine un repli (icône Lucide de la catégorie) ; le système est
+//! redemandé un peu plus tard, au plus [`MAX_TRIES`] fois en tout (fichier pas encore
+//! téléchargé, Explorateur occupé…). Un fichier modifié (icône d'un raccourci changée)
+//! est redemandé, l'ancienne icône restant affichée en attendant.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +17,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
+use jiff::Timestamp;
 use tidy_platform::IconImage;
 
 /// Nombre maximal d'icônes gardées en texture.
@@ -40,6 +44,8 @@ struct Entry {
     used: Instant,
     /// Demandes restées sans icône.
     failures: u8,
+    /// Date de modification du fichier à la dernière demande.
+    stamp: Option<Timestamp>,
 }
 
 impl Entry {
@@ -68,6 +74,9 @@ pub struct IconCache {
     jobs: Sender<Job>,
     done: Receiver<Done>,
     last_sweep: Instant,
+    /// Dernier passage où une icône a été affichée : l'âge des icônes se compte
+    /// jusque-là, pas jusqu'à maintenant (bureau resté sans se redessiner).
+    last_use: Instant,
 }
 
 impl IconCache {
@@ -101,20 +110,38 @@ impl IconCache {
             jobs,
             done,
             last_sweep: Instant::now(),
+            last_use: Instant::now(),
         }
     }
 
     /// Texture de l'icône de `path` à `px` pixels, si elle est prête. La première
     /// demande lance le chargement ; `None` en attendant ou sans icône système.
-    pub fn get(&mut self, path: &Path, px: u32, thumbnail: bool) -> Option<TextureId> {
+    /// `stamp` : date de modification du fichier ; si elle change, l'icône est
+    /// redemandée (l'ancienne reste affichée jusqu'à l'arrivée de la nouvelle).
+    pub fn get(
+        &mut self,
+        path: &Path,
+        px: u32,
+        thumbnail: bool,
+        stamp: Option<Timestamp>,
+    ) -> Option<TextureId> {
         let key = (path.to_path_buf(), px);
         let now = Instant::now();
+        self.last_use = now;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.used = now;
-            if let Slot::Ready(t) = &entry.slot {
-                return Some(t.id());
-            }
-            if entry.retry_due(now) {
+            if entry.stamp != stamp {
+                entry.stamp = stamp;
+                entry.failures = 0;
+                let job = Job {
+                    path: key.0,
+                    px,
+                    thumbnail,
+                };
+                if self.jobs.send(job).is_ok() && !matches!(entry.slot, Slot::Ready(_)) {
+                    entry.slot = Slot::Pending;
+                }
+            } else if entry.retry_due(now) {
                 let job = Job {
                     path: key.0,
                     px,
@@ -124,7 +151,10 @@ impl IconCache {
                     entry.slot = Slot::Pending;
                 }
             }
-            return None;
+            return match &entry.slot {
+                Slot::Ready(t) => Some(t.id()),
+                _ => None,
+            };
         }
         let sent = self.jobs.send(Job {
             path: key.0.clone(),
@@ -140,6 +170,7 @@ impl IconCache {
             slot,
             used: now,
             failures: 0,
+            stamp,
         };
         self.entries.insert(key, entry);
         None
@@ -153,16 +184,18 @@ impl IconCache {
             let Some(entry) = self.entries.get_mut(&done.key) else {
                 continue;
             };
-            entry.slot = match done.image.and_then(to_color_image) {
+            match done.image.and_then(to_color_image) {
                 Some(image) => {
                     let name = format!("icône {}", done.key.0.display());
-                    Slot::Ready(ctx.load_texture(name, image, TextureOptions::LINEAR))
+                    entry.slot = Slot::Ready(ctx.load_texture(name, image, TextureOptions::LINEAR));
                 }
+                // Nouvelle demande sans réponse : l'ancienne icône reste.
+                None if matches!(entry.slot, Slot::Ready(_)) => {}
                 None => {
                     entry.failures = entry.failures.saturating_add(1);
-                    Slot::Missing(Instant::now())
+                    entry.slot = Slot::Missing(Instant::now());
                 }
-            };
+            }
         }
         any
     }
@@ -172,7 +205,9 @@ impl IconCache {
         self.entries.retain(|(p, _), _| p != path);
     }
 
-    /// Libère les textures en trop ou inutilisées depuis longtemps.
+    /// Libère les textures en trop ou inutilisées depuis longtemps. L'âge se compte
+    /// jusqu'au dernier affichage d'une icône : rien n'est libéré tant que le bureau
+    /// ne se redessine pas (autre fenêtre au premier plan).
     pub fn sweep(&mut self) {
         let now = Instant::now();
         if now.duration_since(self.last_sweep) < Duration::from_secs(5)
@@ -181,11 +216,12 @@ impl IconCache {
             return;
         }
         self.last_sweep = now;
+        let last_use = self.last_use;
         let ages: Vec<(Key, Duration)> = self
             .entries
             .iter()
             .filter(|(_, e)| !matches!(e.slot, Slot::Pending))
-            .map(|(k, e)| (k.clone(), now.duration_since(e.used)))
+            .map(|(k, e)| (k.clone(), last_use.saturating_duration_since(e.used)))
             .collect();
         let evicted = evictions(ages, CAPACITY, IDLE);
         if !evicted.is_empty() {
@@ -228,6 +264,7 @@ mod tests {
             slot,
             used: t0,
             failures,
+            stamp: None,
         };
         assert!(!entry(Slot::Missing(t0), 1).retry_due(t0));
         assert!(entry(Slot::Missing(t0), 1).retry_due(t0 + RETRY));
