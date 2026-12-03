@@ -12,7 +12,7 @@
 
 use egui::{Align2, CornerRadius, FontId, Sense, Ui, vec2};
 use tidy_core::category::Category;
-use tidy_core::model::{BoxId, BoxKind, DeskBox, ListColumn, SortKey, ViewMode};
+use tidy_core::model::{BoxId, BoxKind, CompactSide, DeskBox, ListColumn, SortKey, ViewMode};
 use tidy_ui::{icons, t, theme};
 
 use super::action::Action;
@@ -43,6 +43,8 @@ pub enum Page {
     RulesTargets,
     /// « Ajouter un élément système ▸ » (Corbeille, Ce PC… ; Windows).
     System,
+    /// « Affichage ▸ Compacter ▸ » : côté vers lequel tasser les icônes.
+    Compact,
 }
 
 /// Ce que le menu ☰ doit savoir en plus de la boîte.
@@ -449,6 +451,14 @@ pub fn box_menu(b: &DeskBox, page: Page, cx: &MenuCx) -> Vec<Entry> {
                     },
                 ),
             ];
+            // Grille : « Compacter ▸ » (tasser les icônes vers un côté).
+            if b.view == ViewMode::Grid && b.kind == BoxKind::Normal {
+                e.push(item(
+                    icons::MOVE,
+                    t!("box.compact"),
+                    EntryKind::Open(Page::Compact),
+                ));
+            }
             // Liste : colonnes à afficher à droite du nom.
             if b.view == ViewMode::List {
                 e.push(Entry::Separator);
@@ -501,6 +511,41 @@ pub fn box_menu(b: &DeskBox, page: Page, cx: &MenuCx) -> Vec<Entry> {
                     Action::ToggleExcludeQuickAccess { b: id },
                 ),
             ]);
+            e
+        }
+        Page::Compact => {
+            let mut e = vec![
+                item(
+                    icons::BACK,
+                    t!("box.menu_back"),
+                    EntryKind::Open(Page::View),
+                ),
+                Entry::Separator,
+                check(
+                    icons::GRID,
+                    t!("box.compact_off"),
+                    b.compact.is_none(),
+                    Action::SetCompact { b: id, side: None },
+                ),
+                Entry::Separator,
+            ];
+            for side in CompactSide::ALL {
+                let (icon, label) = match side {
+                    CompactSide::Top => (icons::CHEVRON_UP, t!("box.compact_top")),
+                    CompactSide::Bottom => (icons::CHEVRON_DOWN, t!("box.compact_bottom")),
+                    CompactSide::Left => (icons::CHEVRON_LEFT, t!("box.compact_left")),
+                    CompactSide::Right => (icons::CHEVRON_RIGHT, t!("box.compact_right")),
+                };
+                e.push(check(
+                    icon,
+                    label,
+                    b.compact == Some(side),
+                    Action::SetCompact {
+                        b: id,
+                        side: Some(side),
+                    },
+                ));
+            }
             e
         }
         Page::Merge => {

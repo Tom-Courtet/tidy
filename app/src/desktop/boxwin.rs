@@ -338,6 +338,9 @@ pub fn draw(
             single_click: v.single_click,
             portal: v.portal.is_some(),
             free: items::free_grid(b),
+            compact: b
+                .compact
+                .filter(|_| b.view == tidy_core::model::ViewMode::Grid),
             filter: query.as_deref(),
             inert: on_edge,
         };

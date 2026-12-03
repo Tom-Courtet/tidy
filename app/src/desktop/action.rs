@@ -118,6 +118,11 @@ pub enum Action {
         b: BoxId,
         size: f32,
     },
+    /// « Compacter » : côté vers lequel tasser les icônes, ou `None` (désactivé).
+    SetCompact {
+        b: BoxId,
+        side: Option<tidy_core::model::CompactSide>,
+    },
     ToggleRoll {
         b: BoxId,
     },

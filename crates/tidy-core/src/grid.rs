@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::ItemRef;
+use crate::model::{CompactSide, ItemRef};
 
 /// Une case de la grille (colonne, ligne), à partir de 0 en haut à gauche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -94,6 +94,32 @@ pub fn layout(items: &[&str], cells: &BTreeMap<ItemRef, Cell>, columns: usize) -
     out.into_iter().flatten().collect()
 }
 
+/// « Compacter » : cases de `count` éléments (dans l'ordre) tassés vers `side`, sur
+/// `columns` colonnes, la boîte montrant `visible_rows` lignes. Haut : ligne par
+/// ligne depuis le haut ; bas : depuis la ligne du bas en remontant ; gauche et
+/// droite : colonne par colonne, de haut en bas, depuis ce bord. Quand tout ne tient
+/// pas dans la hauteur visible, la grille s'allonge (et défile).
+pub fn compacted(
+    count: usize,
+    columns: usize,
+    visible_rows: usize,
+    side: CompactSide,
+) -> Vec<Cell> {
+    let columns = columns.max(1);
+    let rows = visible_rows.max(1).max(count.div_ceil(columns));
+    (0..count)
+        .map(|i| {
+            let (col, row) = match side {
+                CompactSide::Top => (i % columns, i / columns),
+                CompactSide::Bottom => (i % columns, rows - 1 - i / columns),
+                CompactSide::Left => (i / rows, i % rows),
+                CompactSide::Right => (columns - 1 - i / rows, i % rows),
+            };
+            Cell::new(col as u32, row as u32)
+        })
+        .collect()
+}
+
 /// Nombre de lignes occupées par `layout`.
 pub fn rows(layout: &[Cell]) -> u32 {
     layout.iter().map(|c| c.row + 1).max().unwrap_or(0)
@@ -144,6 +170,23 @@ mod tests {
 
     fn at(c: u32, r: u32) -> Cell {
         Cell::new(c, r)
+    }
+
+    #[test]
+    fn compacting_packs_toward_each_side() {
+        // 5 éléments, 3 colonnes, 3 lignes visibles.
+        let top = compacted(5, 3, 3, CompactSide::Top);
+        assert_eq!(top, [at(0, 0), at(1, 0), at(2, 0), at(0, 1), at(1, 1)]);
+        let bottom = compacted(5, 3, 3, CompactSide::Bottom);
+        assert_eq!(bottom, [at(0, 2), at(1, 2), at(2, 2), at(0, 1), at(1, 1)]);
+        let left = compacted(5, 3, 3, CompactSide::Left);
+        assert_eq!(left, [at(0, 0), at(0, 1), at(0, 2), at(1, 0), at(1, 1)]);
+        let right = compacted(5, 3, 3, CompactSide::Right);
+        assert_eq!(right, [at(2, 0), at(2, 1), at(2, 2), at(1, 0), at(1, 1)]);
+        // Trop d'éléments pour la hauteur : la grille s'allonge, sans sortir des colonnes.
+        let many = compacted(7, 2, 2, CompactSide::Right);
+        assert!(many.iter().all(|c| c.col < 2 && c.row < 4));
+        assert_eq!(many[0], at(1, 0));
     }
 
     #[test]

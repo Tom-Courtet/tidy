@@ -100,6 +100,21 @@ pub struct SortOrder {
     pub group_by_date: bool,
 }
 
+/// « Compacter » : côté vers lequel les icônes d'une boîte se tassent, sans case vide,
+/// en passant à la ligne (haut, bas) ou à la colonne (gauche, droite) suivante.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl CompactSide {
+    pub const ALL: [CompactSide; 4] = [Self::Top, Self::Bottom, Self::Left, Self::Right];
+}
+
 /// Présentation des éléments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -347,6 +362,10 @@ pub struct DeskBox {
     /// masqués du bureau du système). Son raccourci la montre un moment.
     #[serde(default)]
     pub hidden: bool,
+    /// « Compacter » (vue en grille) : les icônes se tassent vers ce côté. `None` :
+    /// grille ordinaire (cases libres en ordre manuel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<CompactSide>,
 }
 
 impl DeskBox {
@@ -370,6 +389,7 @@ impl DeskBox {
             frozen: false,
             search_in_title: false,
             hidden: false,
+            compact: None,
         }
     }
 

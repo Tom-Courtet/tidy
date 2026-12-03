@@ -1467,6 +1467,7 @@ impl Desktop {
                     t.cells.clear();
                 }
             }),
+            Action::SetCompact { b, side } => self.edit_box(b, |x| x.compact = side),
             Action::SetIconSize { b, size } => {
                 let default = self.settings.default_appearance.clone();
                 self.edit_box(b, |x| {

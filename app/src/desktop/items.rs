@@ -16,8 +16,8 @@ use jiff::tz::TimeZone;
 use tidy_core::category::Category;
 use tidy_core::grid::{self, Cell};
 use tidy_core::model::{
-    Appearance, BoxId, BoxKind, DeskBox, ItemRef, ListColumn, ListColumns, SortKey, SortOrder, Tab,
-    ViewMode,
+    Appearance, BoxId, BoxKind, CompactSide, DeskBox, ItemRef, ListColumn, ListColumns, SortKey,
+    SortOrder, Tab, ViewMode,
 };
 use tidy_core::rules::ItemInfo;
 use tidy_core::sort::{DateGroup, date_group_in, sort_items};
@@ -58,9 +58,11 @@ pub fn dir_entries(mut items: Vec<ItemInfo>, sort: SortOrder) -> Vec<ItemInfo> {
 }
 
 /// Cases notées de l'onglet actif quand la grille est libre : ordre manuel, sans
-/// regroupement, vue en grille, boîte ordinaire. `None` : les éléments se suivent.
+/// regroupement, vue en grille, boîte ordinaire, sans « Compacter ». `None` : les
+/// éléments se suivent.
 pub fn free_grid(b: &DeskBox) -> Option<&BTreeMap<ItemRef, Cell>> {
     let free = b.kind == BoxKind::Normal
+        && b.compact.is_none()
         && b.view == ViewMode::Grid
         && b.sort.key == SortKey::Manual
         && !b.sort.group_by_date;
@@ -420,6 +422,8 @@ pub struct ItemsView<'a> {
     pub portal: bool,
     /// Grille libre : cases notées ([`free_grid`]).
     pub free: Option<&'a BTreeMap<ItemRef, Cell>>,
+    /// « Compacter » : côté vers lequel les icônes se tassent (vue en grille).
+    pub compact: Option<CompactSide>,
     /// Recherche dans la barre de titre : texte replié ([`super::search::fold`]). Seuls
     /// les éléments qui correspondent sont affichés ; en grille libre, ils gardent
     /// leur case.
@@ -522,18 +526,31 @@ fn section_title(ui: &mut Ui, label: &str, width: f32) {
 /// qui ferait apparaître une barre de défilement pour rien.
 const ROUNDING_SLACK: f32 = 2.0;
 
+/// Lignes entières visibles dans `visible_h`.
+fn visible_rows(cell_h: f32, visible_h: f32) -> usize {
+    ((visible_h + ROUNDING_SLACK) / cell_h).floor() as usize
+}
+
 /// Hauteur de la grille : `used` lignes occupées, de hauteur `cell_h`, dans
 /// `visible_h`. En grille libre, elle remplit la hauteur visible (on dépose sur
 /// n'importe quelle case) et ajoute une ligne vide pendant un glisser, pour déposer
 /// sous la dernière ligne ; jamais sinon, sans quoi une boîte d'une ligne aurait une
-/// barre de défilement.
-fn grid_height(used: usize, cell_h: f32, visible_h: f32, free: bool, dragging: bool) -> f32 {
+/// barre de défilement. Compactée vers le bas, la gauche ou la droite (`fill`), elle
+/// remplit aussi la hauteur visible.
+fn grid_height(
+    used: usize,
+    cell_h: f32,
+    visible_h: f32,
+    free: bool,
+    fill: bool,
+    dragging: bool,
+) -> f32 {
     let mut rows = used;
-    if free {
-        if dragging {
-            rows += 1;
-        }
-        rows = rows.max(((visible_h + ROUNDING_SLACK) / cell_h).floor() as usize);
+    if free && dragging {
+        rows += 1;
+    }
+    if free || fill {
+        rows = rows.max(visible_rows(cell_h, visible_h));
     }
     let height = rows as f32 * cell_h;
     if height > visible_h && height - visible_h <= ROUNDING_SLACK {
@@ -557,9 +574,17 @@ fn grid(
 ) {
     let m = grid_metrics(width, v.look.icon_size);
     let names: Vec<&str> = section.items.iter().map(|i| i.name.as_str()).collect();
-    let cells: Vec<Cell> = match v.free {
-        Some(noted) => grid::layout(&names, noted, m.columns),
-        None => (0..names.len())
+    // Compacter : seulement sans regroupement par date (une seule section).
+    let compact = v.compact.filter(|_| section.group.is_none());
+    let cells: Vec<Cell> = match (v.free, compact) {
+        (Some(noted), _) => grid::layout(&names, noted, m.columns),
+        (None, Some(side)) => grid::compacted(
+            names.len(),
+            m.columns,
+            visible_rows(m.cell.y, visible_h),
+            side,
+        ),
+        (None, None) => (0..names.len())
             .map(|i| Cell::new((i % m.columns) as u32, (i / m.columns) as u32))
             .collect(),
     };
@@ -571,6 +596,7 @@ fn grid(
         m.cell.y,
         visible_h,
         v.free.is_some(),
+        compact.is_some_and(|s| s != CompactSide::Top),
         dragging,
     );
     let (area, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -1002,19 +1028,30 @@ mod tests {
     fn a_one_row_box_has_no_extra_row() {
         let cell = grid_cell(35.0).y;
         // Boîte d'une ligne, trois icônes : pas de ligne vide, donc pas de défilement.
-        assert_eq!(grid_height(1, cell, cell, true, false), cell);
-        assert_eq!(grid_height(1, cell, cell, false, false), cell);
+        assert_eq!(grid_height(1, cell, cell, true, false, false), cell);
+        assert_eq!(grid_height(1, cell, cell, false, false, false), cell);
         // Un pixel de moins (arrondi à 125 %) : toujours pas de barre.
-        assert_eq!(grid_height(1, cell, cell - 1.0, true, false), cell - 1.0);
+        assert_eq!(
+            grid_height(1, cell, cell - 1.0, true, false, false),
+            cell - 1.0
+        );
         // Pendant un glisser : une ligne de dépôt sous la dernière.
-        assert_eq!(grid_height(1, cell, cell, true, true), 2.0 * cell);
+        assert_eq!(grid_height(1, cell, cell, true, false, true), 2.0 * cell);
         // Grille libre plus haute que son contenu : elle remplit la hauteur.
         assert_eq!(
-            grid_height(1, cell, 3.0 * cell + 5.0, true, false),
+            grid_height(1, cell, 3.0 * cell + 5.0, true, false, false),
+            3.0 * cell
+        );
+        // Compactée vers le bas : elle remplit aussi la hauteur.
+        assert_eq!(
+            grid_height(1, cell, 3.0 * cell, false, true, false),
             3.0 * cell
         );
         // Vraiment trop d'éléments : la barre de défilement reste.
-        assert_eq!(grid_height(3, cell, 2.0 * cell, false, false), 3.0 * cell);
+        assert_eq!(
+            grid_height(3, cell, 2.0 * cell, false, false, false),
+            3.0 * cell
+        );
     }
     use tidy_core::model::ItemRef;
 
