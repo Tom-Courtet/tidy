@@ -159,6 +159,12 @@ impl DesktopPlatform for WindowsPlatform {
         }
     }
 
+    fn bring_surface_forward(&self, title: &str) {
+        if let Some(hwnd) = window::find_titled(title) {
+            window::bring_forward(hwnd);
+        }
+    }
+
     fn open(&self, path: &Path) -> Result<()> {
         let text = path.to_string_lossy();
         // Élément système (Corbeille, Ce PC…) : son nom d'analyse `::{CLSID}`, ouvert

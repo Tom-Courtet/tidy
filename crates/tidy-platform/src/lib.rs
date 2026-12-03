@@ -214,6 +214,10 @@ pub trait DesktopPlatform: Send + Sync {
     /// remet au niveau du bureau (`false`).
     fn raise_desktop_surface(&self, _title: &str, _raised: bool) {}
 
+    /// Passe la surface `title` devant les autres surfaces posées sur le bureau (boîte
+    /// qu'on déplie), en la laissant sous les applications.
+    fn bring_surface_forward(&self, _title: &str) {}
+
     /// Ouvre un fichier ou un dossier avec l'application par défaut.
     fn open(&self, path: &Path) -> Result<()>;
 

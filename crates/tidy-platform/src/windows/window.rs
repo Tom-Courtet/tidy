@@ -6,9 +6,11 @@
 //! 1. **Propriétaire `Progman`** (la fenêtre du bureau) : une fenêtre possédée reste
 //!    toujours au-dessus de son propriétaire, et « Afficher le bureau » ne masque pas
 //!    les fenêtres possédées par le bureau.
-//! 2. **Toujours en bas de la pile** : une sous-classe de la fenêtre remplace tout
-//!    changement d'ordre (clic, activation) par `HWND_BOTTOM`. Avec le propriétaire, la
-//!    fenêtre se retrouve juste au-dessus du bureau.
+//! 2. **Toujours sous les applis** : une sous-classe de la fenêtre remplace tout
+//!    changement d'ordre (clic, activation) par une place juste au-dessus des autres
+//!    boîtes, ou `HWND_BOTTOM` s'il n'y en a pas. Avec le propriétaire, la fenêtre se
+//!    retrouve au-dessus du bureau ; la boîte cliquée ou dépliée passe devant les
+//!    autres.
 //!
 //! Plus `WS_EX_TOOLWINDOW` : ni barre des tâches, ni Alt+Tab.
 //!
@@ -21,10 +23,11 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GetWindowLongPtrW,
-    GetWindowTextW, HWND_BOTTOM, HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    WINDOWPOS, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumThreadWindows, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWLP_HWNDPARENT,
+    GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
+    HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINDOWPOS,
+    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::BOOL;
 
@@ -99,7 +102,10 @@ unsafe extern "system" fn keep_at_bottom(
         // système nous laisse modifier.
         let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
         if pos.flags & SWP_NOZORDER == 0 {
-            pos.hwndInsertAfter = HWND_BOTTOM;
+            match above_other_surfaces(hwnd) {
+                Some(after) => pos.hwndInsertAfter = after,
+                None => pos.flags |= SWP_NOZORDER,
+            }
         }
     }
     // SAFETY: on rend la main à la procédure d'origine, avec les mêmes arguments.
@@ -170,6 +176,61 @@ pub fn make_surface(hwnd: HWND, frame: Rect, level: SurfaceLevel) {
             w,
             h,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+/// Où insérer `hwnd` pour qu'elle passe juste au-dessus de la plus haute des autres
+/// fenêtres de Tidy posées sur le bureau (boîtes, widgets), donc devant elles mais
+/// toujours sous les applications : `HWND_BOTTOM` s'il n'y en a aucune, `None` si
+/// `hwnd` est déjà la plus haute (et pas « au-dessus de tout »). Lectures seules, sans message : appelable depuis la
+/// procédure de la fenêtre.
+fn above_other_surfaces(hwnd: HWND) -> Option<HWND> {
+    // SAFETY: lectures de l'ordre et du style des fenêtres, sans message envoyé.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        // « Au-dessus de tout » (accès rapide qui finit) : elle doit redescendre, même
+        // si elle est en tête de la pile.
+        let topmost = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        let mut w = GetTopWindow(std::ptr::null_mut());
+        while !w.is_null() {
+            if w == hwnd {
+                if !topmost {
+                    return None;
+                }
+                w = GetWindow(w, GW_HWNDNEXT);
+                continue;
+            }
+            let ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+            if GetWindowThreadProcessId(w, std::ptr::null_mut()) == thread
+                && IsWindowVisible(w) != 0
+                && ex & WS_EX_TOPMOST == 0
+                && ex & WS_EX_TOOLWINDOW != 0
+            {
+                // SetWindowPos place la fenêtre *sous* `hwndInsertAfter` : on vise celle
+                // qui surmonte cette boîte.
+                let above = GetWindow(w, GW_HWNDPREV);
+                return Some(if above.is_null() { HWND_TOP } else { above });
+            }
+            w = GetWindow(w, GW_HWNDNEXT);
+        }
+        Some(HWND_BOTTOM)
+    }
+}
+
+/// Boîte qu'on déplie : devant les autres boîtes (la sous-classe choisit la place,
+/// voir [`above_other_surfaces`]), sans l'activer.
+pub fn bring_forward(hwnd: HWND) {
+    // SAFETY: `hwnd` est une fenêtre vivante de ce thread (trouvée par son titre).
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }

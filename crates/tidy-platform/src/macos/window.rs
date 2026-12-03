@@ -110,3 +110,13 @@ pub fn raise(title: &str, raised: bool) {
         win.orderFrontRegardless();
     }
 }
+
+/// Devant les autres fenêtres de même niveau (les autres boîtes), sans activer Tidy.
+pub fn bring_forward(title: &str) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if let Some(win) = find_titled(mtm, title) {
+        win.orderFrontRegardless();
+    }
+}

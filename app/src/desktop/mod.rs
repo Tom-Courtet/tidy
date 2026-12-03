@@ -1244,6 +1244,10 @@ impl Desktop {
         };
         win.rolled = want;
         move_window(&self.ctx, win, target);
+        // Dépliée : devant les autres boîtes, qu'elle pourrait recouvrir.
+        if !want && win.placed {
+            tidy_platform::current().bring_surface_forward(&win.title);
+        }
     }
 
     /// Applique une demande de l'utilisateur.
