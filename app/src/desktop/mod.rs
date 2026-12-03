@@ -396,6 +396,8 @@ impl IconSync {
 /// État d'une fenêtre de boîte.
 struct BoxWindow {
     viewport: ViewportId,
+    /// La fenêtre avait le focus au passage précédent.
+    focused: bool,
     title: String,
     /// Cadre de création (constant, pour qu'egui ne replace pas la fenêtre).
     spawn: Rect,
@@ -648,6 +650,7 @@ impl Desktop {
                     rolled: b.rolled_up,
                     anchored_bottom,
                     hovered: false,
+                    focused: false,
                     last_hover: Instant::now(),
                     raised: false,
                     ui: BoxUi::default(),
@@ -2027,6 +2030,7 @@ impl eframe::App for Desktop {
             .as_ref()
             .and_then(|_| self.box_under(tidy_platform::current().mouse_location()));
         let ids: Vec<BoxId> = self.state.boxes.iter().map(|b| b.id).collect();
+        let popup_open = self.overlay.popup_kind().is_some();
         for id in ids {
             self.refresh_sections(id);
             self.apply_roll(id);
@@ -2071,15 +2075,26 @@ impl eframe::App for Desktop {
                 Some(boxwin::resize_step(b, &look, portal))
             };
             let (vault_box, vault_settings) = (&mut self.vault, &self.settings.vault);
-            let (res, outer) = ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
-                let res = if private {
-                    vault_box.draw(ui, &view, box_ui, icons, &mut out, vault_settings)
-                } else {
-                    boxwin::draw(ui, &view, box_ui, icons, &mut out)
-                };
-                (res, ui.ctx().input(|i| i.viewport().outer_rect))
-            });
+            let (res, outer, focused) =
+                ctx.show_viewport_immediate(viewport, builder, |ui, _class| {
+                    let res = if private {
+                        vault_box.draw(ui, &view, box_ui, icons, &mut out, vault_settings)
+                    } else {
+                        boxwin::draw(ui, &view, box_ui, icons, &mut out)
+                    };
+                    let (outer, focused) = ui.ctx().input(|i| {
+                        let v = i.viewport();
+                        (v.outer_rect, v.focused.unwrap_or(false))
+                    });
+                    (res, outer, focused)
+                });
             drop(view);
+            // Clic ailleurs (bureau, autre fenêtre, autre boîte) : la sélection s'en va,
+            // sauf pendant un menu ouvert sur ces éléments.
+            if win.focused && !focused && !popup_open {
+                win.ui.items.selected.clear();
+            }
+            win.focused = focused;
             win.sections = sections;
             win.grid = res
                 .grid
@@ -2264,6 +2279,7 @@ mod tests {
             rolled: true,
             anchored_bottom: true,
             hovered: false,
+            focused: false,
             last_hover: Instant::now(),
             raised: false,
             ui: BoxUi::default(),
