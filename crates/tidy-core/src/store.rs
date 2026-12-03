@@ -4,11 +4,17 @@
 //! remplace (essais avec des données jetables). L'écriture passe par un fichier
 //! temporaire renommé : un plantage en pleine sauvegarde ne corrompt jamais un fichier.
 //! Un fichier illisible est mis de côté (`.bad`) et remplacé par les valeurs par
-//! défaut : Tidy démarre toujours.
+//! défaut : Tidy démarre toujours. Seul l'écrivain d'un fichier le met de côté ; les
+//! autres processus le lisent avec [`Store::peek`] (ou [`Store::try_load`]).
+//!
+//! Sous Windows, un antivirus, l'indexeur ou OneDrive tiennent parfois un fichier un
+//! instant : le renommage final est réessayé ([`retry_transient`]). Un fichier modifié
+//! par plusieurs processus (`config.json`) passe par [`Store::update`], sous verrou.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -155,16 +161,18 @@ impl Store {
                     bad.display()
                 );
                 let _ = fs::rename(&path, &bad);
+                prune_bad_copies(&path, MAX_BAD_COPIES);
                 T::default()
             }
         })
     }
 
     /// Relit `T` après un changement (réglages, état…) dans `current`. Une erreur de
-    /// lecture (fichier verrouillé un instant) garde `current` au lieu de le remplacer
-    /// par les valeurs par défaut. `true` : relu.
+    /// lecture (fichier verrouillé un instant) ou un contenu illisible garde `current`
+    /// au lieu de le remplacer par les valeurs par défaut ; le fichier n'est jamais mis
+    /// de côté (c'est à son écrivain de le faire). `true` : relu.
     pub fn reload<T: Versioned>(&self, current: &mut T) -> bool {
-        match self.load_checked() {
+        match self.try_load() {
             Ok(value) => {
                 *current = value;
                 true
@@ -193,10 +201,193 @@ impl Store {
             .with_context(|| format!("{} illisible", path.display()))
     }
 
+    /// Lit `T` sans jamais rien mettre de côté ni réécrire, pour un processus qui
+    /// n'est pas l'écrivain du fichier : absent, illisible ou verrouillé un instant,
+    /// valeurs par défaut (journal).
+    pub fn peek<T: Versioned>(&self) -> T {
+        self.try_load().unwrap_or_else(|e| {
+            log::warn!("{e:#} : valeurs par défaut (fichier laissé en place)");
+            T::default()
+        })
+    }
+
     /// Enregistre `value` de façon atomique.
     pub fn save<T: Versioned>(&self, value: &T) -> Result<()> {
         let text = serde_json::to_string_pretty(value)?;
         write_atomic(&self.path_of::<T>(), text.as_bytes())
+    }
+
+    /// Modifie `T` sous verrou (`<fichier>.lock`) : relit le fichier, applique
+    /// `change`, puis l'écrit. Deux processus qui modifient le même fichier en même
+    /// temps (agent, bureau, fenêtre principale) ne s'écrasent plus : le second relit
+    /// le travail du premier. Rend la valeur enregistrée. Erreur : verrou pas obtenu
+    /// en [`LOCK_TIMEOUT`], fichier illisible (jamais remplacé) ou écriture impossible.
+    pub fn update<T: Versioned>(&self, change: impl FnOnce(&mut T)) -> Result<T> {
+        let path = self.path_of::<T>();
+        let _lock = FileLock::acquire(&lock_path(&path), LOCK_TIMEOUT)?;
+        let mut value: T = self.load_checked()?;
+        change(&mut value);
+        self.save(&value)?;
+        Ok(value)
+    }
+
+    /// Retire les fichiers temporaires d'écritures interrompues (plantage, arrêt
+    /// brutal) plus vieux que `max_age`, dans le dossier de données et ses
+    /// sous-dossiers directs. Rend le nombre de fichiers retirés.
+    pub fn clean_stale_temp(&self, max_age: Duration) -> usize {
+        let mut dirs = vec![self.root.clone()];
+        if let Ok(entries) = fs::read_dir(&self.root) {
+            dirs.extend(
+                entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path()),
+            );
+        }
+        let now = SystemTime::now();
+        let mut removed = 0;
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if !is_temp_name(&entry.file_name().to_string_lossy()) {
+                    continue;
+                }
+                let old = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= max_age);
+                if old && entry.file_type().is_ok_and(|t| t.is_file()) {
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => removed += 1,
+                        Err(e) => log::debug!("{} non retiré : {e}", entry.path().display()),
+                    }
+                }
+            }
+        }
+        removed
+    }
+}
+
+/// Attente maximale du verrou de [`Store::update`].
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Copies `.bad-*` gardées par fichier (la toute première, `.bad`, reste aussi).
+const MAX_BAD_COPIES: usize = 3;
+
+/// Fichier de verrou de `path` (`config.json` → `config.json.lock`).
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+/// Verrou exclusif sur un fichier, rendu quand la valeur disparaît (et par le système
+/// si le processus s'arrête brutalement).
+struct FileLock(#[allow(dead_code)] fs::File);
+
+impl FileLock {
+    fn acquire(path: &Path, timeout: Duration) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("verrou {}", path.display()))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(fs::TryLockError::WouldBlock) => bail!(
+                    "verrou {} tenu par un autre processus depuis plus de {timeout:?}",
+                    path.display()
+                ),
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(e).with_context(|| format!("verrou {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+/// Fichier temporaire de [`write_atomic`] (`config.tmp-<pid>-<n>`).
+fn is_temp_name(name: &str) -> bool {
+    let Some((_, rest)) = name.rsplit_once(".tmp-") else {
+        return false;
+    };
+    let numeric = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    matches!(rest.split_once('-'), Some((pid, n)) if numeric(pid) && numeric(n))
+}
+
+/// Garde au plus `keep` copies `<fichier>.bad-<horodatage>` de `path` : les plus
+/// récentes. La première copie (`.bad`, sans horodatage) n'est jamais retirée.
+fn prune_bad_copies(path: &Path, keep: usize) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.bad-", name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut copies: Vec<(u128, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let stamp = file.strip_prefix(&prefix)?.parse::<u128>().ok()?;
+            Some((stamp, e.path()))
+        })
+        .collect();
+    if copies.len() <= keep {
+        return;
+    }
+    copies.sort();
+    for (_, old) in &copies[..copies.len() - keep] {
+        if let Err(e) = fs::remove_file(old) {
+            log::debug!("{} non retiré : {e}", old.display());
+        }
+    }
+}
+
+/// Erreur passagère de Windows sur un fichier tenu un instant par un autre programme
+/// (antivirus, indexeur, OneDrive) : accès refusé (5) ou fichier partagé (32).
+fn is_transient(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)))
+}
+
+/// Pauses entre les essais de [`retry_transient`] (5 essais en tout).
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(20),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
+
+/// Fait `op`, et la refait (5 essais, de 20 à 200 ms d'écart) tant qu'elle échoue sur
+/// une erreur passagère ([`is_transient`]). Les autres erreurs sont rendues aussitôt.
+pub fn retry_transient<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut delays = RETRY_DELAYS.iter();
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(e) if is_transient(&e) => match delays.next() {
+                Some(delay) => {
+                    log::debug!("fichier tenu par un autre programme ({e}) : nouvel essai");
+                    std::thread::sleep(*delay);
+                }
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -279,7 +470,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, path).with_context(|| format!("écriture de {}", path.display()))
+        retry_transient(|| fs::rename(&tmp, path))
+            .with_context(|| format!("écriture de {}", path.display()))
     })();
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -404,6 +596,129 @@ mod tests {
         }
         let text = fs::read_to_string(store.path_of::<Settings>()).unwrap();
         assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
+    }
+
+    /// Fichier tenu un instant par un autre programme : l'opération est refaite, au
+    /// plus cinq fois ; une autre erreur est rendue aussitôt.
+    #[test]
+    fn transient_errors_are_retried() {
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let mut calls = 0;
+        let result = retry_transient(|| {
+            calls += 1;
+            if calls < 4 { Err(denied()) } else { Ok(calls) }
+        });
+        assert_eq!(result.unwrap(), 4);
+
+        let mut calls = 0;
+        let result: std::io::Result<()> = retry_transient(|| {
+            calls += 1;
+            Err(denied())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 5, "cinq essais en tout");
+
+        let mut calls = 0;
+        let result: std::io::Result<()> = retry_transient(|| {
+            calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1, "pas de nouvel essai sur une autre erreur");
+    }
+
+    /// Au plus trois copies `.bad-*` par fichier, les plus récentes ; la première
+    /// (`.bad`) reste.
+    #[test]
+    fn bad_copies_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        for i in 0..6 {
+            fs::write(store.path_of::<Settings>(), format!("{{ abîmé {i}")).unwrap();
+            assert_eq!(store.load::<Settings>(), Settings::default());
+            // Horodatages distincts (millisecondes).
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        let names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config.json.bad"))
+            .collect();
+        assert!(names.contains(&"config.json.bad".to_owned()));
+        assert_eq!(names.len(), 1 + MAX_BAD_COPIES, "{names:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config.json.bad")).unwrap(),
+            "{ abîmé 0"
+        );
+    }
+
+    /// Un processus qui n'écrit pas le fichier le lit sans jamais le mettre de côté.
+    #[test]
+    fn peek_never_sets_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        fs::write(store.path_of::<Settings>(), "{ pas du json").unwrap();
+        assert_eq!(store.peek::<Settings>(), Settings::default());
+        assert!(store.path_of::<Settings>().exists());
+        assert!(!dir.path().join("config.json.bad").exists());
+    }
+
+    /// Modifications concurrentes sous verrou : aucune n'est perdue.
+    #[test]
+    fn updates_under_lock_never_lose_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        store
+                            .update(|s: &mut Settings| s.snapshots.keep += 1)
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let start = Settings::default().snapshots.keep;
+        assert_eq!(store.load::<Settings>().snapshots.keep, start + 40);
+        // Fichier illisible : jamais remplacé par une mise à jour.
+        fs::remove_file(store.path_of::<Settings>()).unwrap();
+        fs::create_dir(store.path_of::<Settings>()).unwrap();
+        assert!(
+            store
+                .update(|s: &mut Settings| s.snapshots.keep = 1)
+                .is_err()
+        );
+    }
+
+    /// Fichiers temporaires d'écritures interrompues : retirés au-delà de l'âge donné,
+    /// rien d'autre n'est touché.
+    #[test]
+    fn stale_temp_files_are_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        fs::create_dir(dir.path().join("snapshots")).unwrap();
+        for name in [
+            "config.tmp-123-0",
+            "snapshots/index.tmp-9-12",
+            "config.json",
+            "notes.tmp-abc",
+            "rapport.tmp",
+        ] {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        assert_eq!(store.clean_stale_temp(Duration::from_secs(3600)), 0);
+        assert_eq!(store.clean_stale_temp(Duration::ZERO), 2);
+        assert!(!dir.path().join("config.tmp-123-0").exists());
+        assert!(!dir.path().join("snapshots/index.tmp-9-12").exists());
+        for kept in ["config.json", "notes.tmp-abc", "rapport.tmp"] {
+            assert!(dir.path().join(kept).exists(), "{kept}");
+        }
     }
 
     #[test]

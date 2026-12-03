@@ -5,8 +5,10 @@
 //!   s'arrête de lui-même ;
 //! - en mode géré, les icônes du Finder ne sont masquées qu'une fois les surfaces du
 //!   bureau posées ([`Command::DesktopReady`]) ;
-//! - trois arrêts imprévus en une minute : Tidy abandonne, **rend les icônes du
-//!   Finder** et attend un nouveau réglage ;
+//! - après un arrêt imprévu, Tidy **rend les icônes** (Finder, icônes rangées) et
+//!   relance le bureau après un délai croissant ([`RESTART_DELAYS`] : 5 s, 30 s, 2 min,
+//!   puis toutes les 5 min), sans jamais abandonner ; un changement d'écrans ou de
+//!   mode le relance aussitôt, et le masquage reprend avec lui ;
 //! - hors du mode géré, et à l'arrêt de l'agent, les icônes du Finder sont rendues si
 //!   Tidy les avait masquées (fichier témoin), y compris après un plantage précédent.
 
@@ -20,12 +22,24 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tidy_core::Store;
 use tidy_core::events::EventBus;
+use tidy_core::screen::Screen;
 use tidy_core::settings::DesktopMode;
 use tidy_platform::finder::{self, SystemFinder};
 
-/// Arrêts imprévus tolérés dans [`CRASH_WINDOW`] avant d'abandonner.
+/// Arrêts imprévus du lecteur des fonds animés tolérés dans [`CRASH_WINDOW`] avant
+/// d'abandonner ([`ChildProcess`]).
 const MAX_CRASHES: usize = 3;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
+/// Délais avant de relancer le bureau après des arrêts imprévus successifs ; le
+/// dernier se répète.
+const RESTART_DELAYS: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+];
+/// Un bureau qui a tourné aussi longtemps sans s'arrêter repart du premier délai.
+const STABLE_RUN: Duration = Duration::from_secs(600);
 /// Fréquence de vérification du processus.
 const POLL: Duration = Duration::from_secs(1);
 /// À l'arrêt de l'agent, délai laissé au bureau pour finir de lui-même (il reçoit
@@ -67,9 +81,33 @@ pub struct Shared {
     pub pending: Vec<tidy_core::DesktopCommand>,
     /// Lancement du bureau, pour le délai de secours de [`super::organizer::flush_late`].
     pub started_at: Option<Instant>,
-    /// Le superviseur a renoncé au bureau (trop d'arrêts) : les icônes rangées ont été
-    /// rendues et ne doivent plus être masquées jusqu'au prochain réglage.
-    pub gave_up: bool,
+    /// Le superviseur attend pour relancer le bureau (arrêt imprévu) : les icônes
+    /// rangées ont été rendues et ne doivent pas être masquées avant la relance.
+    pub restart_pending: bool,
+}
+
+/// Délais de relance du bureau : croissants, jamais d'abandon.
+#[derive(Debug, Default)]
+struct Backoff {
+    /// Arrêts imprévus d'affilée.
+    failures: usize,
+}
+
+impl Backoff {
+    /// Note un arrêt imprévu d'un bureau qui a tourné `ran` ; rend le délai avant de le
+    /// relancer.
+    fn crashed(&mut self, ran: Duration) -> Duration {
+        if ran >= STABLE_RUN {
+            self.failures = 0;
+        }
+        let delay = RESTART_DELAYS[self.failures.min(RESTART_DELAYS.len() - 1)];
+        self.failures += 1;
+        delay
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
 }
 
 #[derive(Clone)]
@@ -101,14 +139,23 @@ impl Supervisor {
     }
 }
 
+/// Relance du bureau prévue après un arrêt imprévu.
+struct Restart {
+    at: Instant,
+    /// Écrans au moment de l'arrêt : s'ils changent, relance aussitôt.
+    screens: Vec<Screen>,
+}
+
 struct Worker {
     store: Store,
     bus: EventBus,
     shared: Arc<Mutex<Shared>>,
     mode: DesktopMode,
     child: Option<Child>,
-    crashes: VecDeque<Instant>,
-    gave_up: bool,
+    /// Lancement du processus en cours.
+    launched_at: Option<Instant>,
+    backoff: Backoff,
+    restart: Option<Restart>,
     ready: bool,
 }
 
@@ -120,8 +167,9 @@ impl Worker {
             shared,
             mode: DesktopMode::Off,
             child: None,
-            crashes: VecDeque::new(),
-            gave_up: false,
+            launched_at: None,
+            backoff: Backoff::default(),
+            restart: None,
             ready: false,
         }
     }
@@ -140,6 +188,7 @@ impl Worker {
                     // `Event::Shutdown` est déjà parti : le bureau verrouille le coffre
                     // puis s'arrête de lui-même. Le tuer tout de suite laisserait les
                     // copies en clair des fichiers ouverts sur le disque.
+                    self.restart = None;
                     self.wait_child(SHUTDOWN_GRACE);
                     self.stop_child();
                     self.restore_finder();
@@ -148,6 +197,7 @@ impl Worker {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     self.check_child();
+                    self.check_restart();
                     super::organizer::flush_late(&self.bus, &self.shared);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
@@ -162,9 +212,10 @@ impl Worker {
     fn apply(&mut self, mode: DesktopMode) {
         log::info!("mode du bureau : {mode:?}");
         self.mode = mode;
-        self.gave_up = false;
-        self.set_gave_up(false);
-        self.crashes.clear();
+        // Nouveau réglage : nouvelle chance, tout de suite.
+        self.restart = None;
+        self.backoff.reset();
+        self.set_restart_pending(false);
         match mode {
             DesktopMode::Off => {
                 // Le bureau verrouille d'abord la boîte privée (rechiffrement des
@@ -194,20 +245,19 @@ impl Worker {
             return;
         }
         self.ready = false;
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(e) => {
-                log::error!("chemin de l'exécutable introuvable : {e}");
-                return;
-            }
-        };
-        match Process::new(exe).arg("--desktop").spawn() {
+        let spawned =
+            std::env::current_exe().and_then(|exe| Process::new(exe).arg("--desktop").spawn());
+        match spawned {
             Ok(child) => {
                 log::info!("bureau lancé (pid {})", child.id());
                 self.child = Some(child);
+                self.launched_at = Some(Instant::now());
                 self.set_running(true);
             }
-            Err(e) => log::error!("lancement du bureau impossible : {e}"),
+            Err(e) => {
+                log::error!("lancement du bureau impossible : {e}");
+                self.schedule_restart(Duration::ZERO);
+            }
         }
     }
 
@@ -244,6 +294,7 @@ impl Worker {
             log::info!("bureau arrêté");
         }
         self.ready = false;
+        self.launched_at = None;
         self.set_running(false);
     }
 
@@ -260,36 +311,64 @@ impl Worker {
                 return;
             }
         };
+        let ran = self
+            .launched_at
+            .take()
+            .map_or(Duration::ZERO, |t| t.elapsed());
         self.child = None;
         self.ready = false;
         self.set_running(false);
-        if self.mode == DesktopMode::Off || self.gave_up {
+        if self.mode == DesktopMode::Off {
             return;
         }
-        log::warn!("le bureau s'est arrêté ({status})");
-        let now = Instant::now();
-        self.crashes.push_back(now);
-        while self
-            .crashes
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > CRASH_WINDOW)
-        {
-            self.crashes.pop_front();
-        }
-        if self.crashes.len() >= MAX_CRASHES {
-            log::error!(
-                "le bureau s'est arrêté {MAX_CRASHES} fois en une minute : Tidy rend les icônes du Finder et n'insiste pas"
-            );
-            self.gave_up = true;
-            // Avant de rendre les icônes : une resynchronisation en attente ne les
-            // remasquera pas.
-            self.set_gave_up(true);
-            self.restore_finder();
-            crate::icons::restore_all(&self.store);
+        log::warn!(
+            "le bureau s'est arrêté ({status}) après {} s",
+            ran.as_secs()
+        );
+        self.schedule_restart(ran);
+    }
+
+    /// Prévoit la relance du bureau après un arrêt imprévu (après `ran` de marche) et
+    /// rend les icônes en attendant : sans boîte pour les montrer, les éléments rangés
+    /// seraient invisibles.
+    fn schedule_restart(&mut self, ran: Duration) {
+        let delay = self.backoff.crashed(ran);
+        log::warn!(
+            "relance du bureau dans {} s (arrêt imprévu n° {}) ; icônes rendues en attendant",
+            delay.as_secs(),
+            self.backoff.failures
+        );
+        // Avant de rendre les icônes : une resynchronisation en attente ne les
+        // remasquera pas.
+        self.set_restart_pending(true);
+        self.restore_finder();
+        crate::icons::restore_all(&self.store);
+        self.restart = Some(Restart {
+            at: Instant::now() + delay,
+            screens: tidy_platform::current().screens(),
+        });
+    }
+
+    /// Relance le bureau à l'heure prévue, ou aussitôt si les écrans ont changé
+    /// (écran rebranché, sortie de veille : souvent la cause d'un arrêt au démarrage).
+    fn check_restart(&mut self) {
+        let Some(restart) = &self.restart else {
+            return;
+        };
+        let due = Instant::now() >= restart.at;
+        let screens_changed = !due && tidy_platform::current().screens() != restart.screens;
+        if !due && !screens_changed {
             return;
         }
-        log::info!("relance du bureau");
-        thread::sleep(Duration::from_millis(300 * self.crashes.len() as u64));
+        if screens_changed {
+            log::info!("écrans changés : relance du bureau sans attendre");
+        } else {
+            log::info!("relance du bureau");
+        }
+        // Le masquage reprend avec le bureau : icônes rangées (il les resynchronise),
+        // Finder en mode géré (à son `DesktopReady`).
+        self.restart = None;
+        self.set_restart_pending(false);
         self.ensure_child();
     }
 
@@ -305,11 +384,11 @@ impl Worker {
         }
     }
 
-    fn set_gave_up(&self, gave_up: bool) {
+    fn set_restart_pending(&self, pending: bool) {
         self.shared
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .gave_up = gave_up;
+            .restart_pending = pending;
     }
 
     /// Note le lancement ou l'arrêt du bureau. À l'arrêt, les commandes qu'il n'a pas
@@ -427,5 +506,25 @@ impl ChildProcess {
 impl Drop for ChildProcess {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Délais de relance : 5 s, 30 s, 2 min, puis 5 min sans fin ; un bureau resté
+    /// longtemps en marche repart du premier délai.
+    #[test]
+    fn restart_delays_grow_and_never_give_up() {
+        let mut b = Backoff::default();
+        let secs: Vec<u64> = (0..7)
+            .map(|_| b.crashed(Duration::from_secs(2)).as_secs())
+            .collect();
+        assert_eq!(secs, [5, 30, 120, 300, 300, 300, 300]);
+        assert_eq!(b.crashed(STABLE_RUN).as_secs(), 5);
+        assert_eq!(b.crashed(Duration::ZERO).as_secs(), 30);
+        b.reset();
+        assert_eq!(b.crashed(Duration::ZERO).as_secs(), 5);
     }
 }

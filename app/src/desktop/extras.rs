@@ -79,8 +79,12 @@ impl Desktop {
     /// prévient l'agent, qui republie les réglages à tous (fenêtre principale
     /// comprise).
     fn toggle_rule_target(&mut self, b: BoxId, category: Option<Category>) {
-        // Relire le fichier : la fenêtre principale a pu le changer entre-temps.
-        let mut settings: Settings = match self.store.load_checked() {
+        // Relire le fichier sous verrou : la fenêtre principale ou l'agent ont pu le
+        // changer entre-temps.
+        let updated = self.store.update(|settings: &mut Settings| {
+            targets::toggle(&mut settings.organization, b, category);
+        });
+        let settings = match updated {
             Ok(settings) => settings,
             Err(e) => {
                 log::error!("réglages non enregistrés : {e:#}");
@@ -88,12 +92,6 @@ impl Desktop {
                 return;
             }
         };
-        targets::toggle(&mut settings.organization, b, category);
-        if let Err(e) = self.store.save(&settings) {
-            log::error!("réglages non enregistrés : {e:#}");
-            self.notice(b, t!("box_extra.rules_save_failed"));
-            return;
-        }
         self.settings = settings;
         let store = self.store.clone();
         std::thread::spawn(move || {

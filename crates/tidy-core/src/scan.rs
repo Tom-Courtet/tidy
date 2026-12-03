@@ -11,7 +11,9 @@
 //!   propriétés, clé `URL`) : jeu si l'adresse est celle d'un lanceur de jeux, sinon lien
 //!   web.
 //!
-//! Seuls les premiers Ko de ces fichiers sont lus ; rien n'est jamais écrit.
+//! Seuls les premiers Ko de ces fichiers sont lus, une fois tant qu'ils ne changent
+//! pas (cache par chemin, taille et date), jamais quand ils sont « en ligne
+//! seulement » (OneDrive) ; rien n'est jamais écrit.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -124,7 +126,7 @@ pub fn read_entry(path: &Path) -> Option<DesktopEntry> {
         return None;
     }
     let is_dir = meta.is_dir();
-    let (category, alias_of) = classify_path(path, &name, is_dir);
+    let (category, alias_of) = classify_cached(path, &name, &meta);
     Some(DesktopEntry {
         info: ItemInfo {
             category,
@@ -177,6 +179,88 @@ fn is_hidden_by_attributes(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn is_hidden_by_attributes(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+/// Fichier « en ligne seulement » (OneDrive, fichiers à la demande) : le lire le
+/// ferait télécharger, voire bloquerait sans réseau (VPN coupé). Attributs de Windows
+/// `RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN` et `OFFLINE`.
+#[cfg(windows)]
+fn is_online_only(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    meta.file_attributes()
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0
+}
+
+#[cfg(not(windows))]
+fn is_online_only(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Clé du cache des catégories : chemin, taille et date de modification.
+type CacheKey = (PathBuf, u64, Option<std::time::SystemTime>);
+/// Catégorie d'un élément et, pour un raccourci, celle de sa cible.
+type Classified = (Category, Option<Category>);
+type CategoryCache = std::collections::HashMap<CacheKey, Classified>;
+
+/// Catégories lues dans le contenu des raccourcis et des liens, gardées tant que le
+/// fichier ne change pas : la surveillance relit le bureau à chaque groupe
+/// d'événements, sans rouvrir chaque raccourci.
+static CATEGORY_CACHE: std::sync::Mutex<Option<CategoryCache>> = std::sync::Mutex::new(None);
+/// Au-delà, le cache est vidé (bureau très chargé, éléments renommés en masse).
+const CACHE_MAX: usize = 4096;
+
+/// [`classify_path`], avec le cache des catégories ; un fichier « en ligne
+/// seulement » n'est pas ouvert (catégorie d'après l'extension, non gardée : elle sera
+/// lue une fois le fichier sur le disque).
+fn classify_cached(
+    path: &Path,
+    name: &str,
+    meta: &std::fs::Metadata,
+) -> (Category, Option<Category>) {
+    let is_dir = meta.is_dir();
+    if is_dir || !reads_content(name) {
+        return classify_path(path, name, is_dir);
+    }
+    let key: CacheKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let mut cache = CATEGORY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(found) = cache.as_ref().and_then(|c| c.get(&key)) {
+        return *found;
+    }
+    if is_online_only(meta) {
+        return (classify_without_content(name), None);
+    }
+    // Pas de verrou pendant la lecture (un fichier réseau peut être lent).
+    drop(cache);
+    let found = classify_path(path, name, is_dir);
+    cache = CATEGORY_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    let map = cache.get_or_insert_with(Default::default);
+    if map.len() >= CACHE_MAX {
+        map.clear();
+    }
+    map.insert(key, found);
+    found
+}
+
+/// Fichiers dont le contenu est lu pour les classer.
+fn reads_content(name: &str) -> bool {
+    matches!(
+        extension_of(name).as_deref(),
+        Some("lnk" | "url" | "webloc" | "inetloc")
+    )
+}
+
+/// Catégorie d'un raccourci ou d'un lien sans lire son contenu.
+fn classify_without_content(name: &str) -> Category {
+    match extension_of(name).as_deref() {
+        Some("lnk") => Category::Application,
+        _ => Category::WebLink,
+    }
 }
 
 /// Catégorie d'un élément, en lisant le contenu des raccourcis et des liens.
@@ -554,6 +638,37 @@ pub mod lnk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le contenu d'un lien est lu une fois par (chemin, taille, date) : tant que le
+    /// fichier ne change pas, la catégorie vient du cache.
+    #[test]
+    fn link_categories_are_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Jeu.url");
+        let game = "[InternetShortcut]\nURL=steam://rungameid/570\n";
+        let web = "[InternetShortcut]\nURL=https://exemple.fr/57\n";
+        assert_eq!(game.len(), web.len());
+        std::fs::write(&path, game).unwrap();
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(read_entry(&path).unwrap().info.category, Category::Game);
+        // Même taille, même date : le cache répond sans relire.
+        std::fs::write(&path, web).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(read_entry(&path).unwrap().info.category, Category::Game);
+        // Date changée : relu.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(read_entry(&path).unwrap().info.category, Category::WebLink);
+    }
 
     #[test]
     fn scans_a_fake_desktop() {

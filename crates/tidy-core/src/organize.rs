@@ -304,20 +304,15 @@ pub fn plan_new_items(
     commands
 }
 
-/// Éléments disparus du bureau : retirés de leur boîte (sans changer l'ordre des
-/// autres) et des non affectés.
+/// Éléments disparus du bureau : retirés des non affectés (le bandeau les compte),
+/// mais **gardés dans leur boîte**. Un fichier disparaît souvent un instant (OneDrive
+/// qui le resynchronise, Office qui l'enregistre en le supprimant puis en le
+/// recréant) : retiré de sa boîte, il reviendrait comme un nouvel élément, rangé
+/// ailleurs. Le bureau ne montre pas les éléments rangés dont le fichier manque ; s'il
+/// revient, il retrouve sa boîte, son onglet et sa place.
 pub fn plan_removed(state: &DesktopState, removed: &[ItemRef]) -> Vec<DesktopCommand> {
     let gone = |i: &ItemRef| removed.contains(i);
     let mut commands = Vec::new();
-    for b in &state.boxes {
-        if b.kind == BoxKind::Normal && b.items().any(gone) {
-            let mut b = b.clone();
-            for tab in &mut b.tabs {
-                tab.items.retain(|i| !gone(i));
-            }
-            commands.push(DesktopCommand::UpsertBox { b });
-        }
-    }
     if state.unassigned.iter().any(gone) {
         let items = state
             .unassigned
@@ -331,18 +326,23 @@ pub fn plan_removed(state: &DesktopState, removed: &[ItemRef]) -> Vec<DesktopCom
 }
 
 /// Élément renommé : il garde sa boîte, son onglet et sa place (ou sa place parmi les
-/// non affectés).
+/// non affectés). Un ancien élément du même nom resté dans une boîte (fichier disparu,
+/// voir [`plan_removed`]) y est oublié : le nom désigne désormais l'élément renommé.
 pub fn plan_renamed(state: &DesktopState, from: &ItemRef, to: &ItemRef) -> Vec<DesktopCommand> {
     let mut commands = Vec::new();
     for b in &state.boxes {
-        if b.kind == BoxKind::Normal && b.contains(from) {
+        if b.kind == BoxKind::Normal && (b.contains(from) || b.contains(to)) {
             let mut b = b.clone();
             for tab in &mut b.tabs {
                 tab.items.retain(|i| i != to);
+                tab.cells.remove(to);
                 for i in &mut tab.items {
                     if i == from {
                         *i = to.clone();
                     }
+                }
+                if let Some(cell) = tab.cells.remove(from) {
+                    tab.cells.insert(to.clone(), cell);
                 }
             }
             commands.push(DesktopCommand::UpsertBox { b });
@@ -738,16 +738,77 @@ mod tests {
         );
         assert!(plan_renamed(&s, &ItemRef("inconnu".into()), &ItemRef("z".into())).is_empty());
 
+        // Disparus : gardés dans leur boîte, retirés des non affectés.
         for c in plan_removed(&s.clone(), &[ItemRef("a".into()), ItemRef("y".into())]) {
             s.apply(c);
         }
         let tabs = &s.find_box(id).unwrap().tabs;
         assert_eq!(
             tabs[0].items,
-            vec![ItemRef("B2".into()), ItemRef("c".into())]
+            vec![
+                ItemRef("a".into()),
+                ItemRef("B2".into()),
+                ItemRef("c".into())
+            ]
         );
         assert_eq!(s.unassigned, vec![ItemRef("X2".into())]);
         assert!(plan_removed(&s, &[ItemRef("absent".into())]).is_empty());
+        assert!(plan_removed(&s, &[ItemRef("c".into())]).is_empty());
+
+        // Un élément renommé sous le nom d'un disparu resté dans une autre boîte : le
+        // disparu est oublié, le renommé garde sa place.
+        let mut other = DeskBox::new("B");
+        other.tabs[0].items = vec![ItemRef("ancien".into()), ItemRef("e".into())];
+        let other_id = other.id;
+        s.boxes.push(other);
+        for c in plan_renamed(&s.clone(), &ItemRef("c".into()), &ItemRef("ancien".into())) {
+            s.apply(c);
+        }
+        assert_eq!(s.box_of(&ItemRef("ancien".into())), Some(id));
+        assert_eq!(
+            s.find_box(other_id).unwrap().tabs[0].items,
+            vec![ItemRef("e".into())]
+        );
+    }
+
+    /// Absence passagère (OneDrive, Office qui supprime puis recrée) : le fichier qui
+    /// revient retrouve sa boîte, même si une règle le rangerait ailleurs, et rien
+    /// n'est signalé comme nouveau.
+    #[test]
+    fn a_briefly_missing_file_keeps_its_box() {
+        let mut state = DesktopState::default();
+        let docs = DeskBox::new("Documents");
+        let images = DeskBox::new("Images");
+        let (docs_id, images_id) = (docs.id, images.id);
+        state.boxes = vec![docs, images];
+        state.rules = vec![Rule::category(images_id, Category::Image)];
+        state.apply(DesktopCommand::Assign {
+            items: vec![(ItemRef("photo.jpg".into()), Some(docs_id))],
+        });
+        let org = Organization {
+            auto_apply_to_new: true,
+            ..Organization::default()
+        };
+        let mut s = state.clone();
+        for c in plan_removed(&s.clone(), &[ItemRef("photo.jpg".into())]) {
+            s.apply(c);
+        }
+        assert_eq!(s, state, "rien ne change à la disparition");
+        let back = [entry("photo.jpg", Category::Image)];
+        assert!(plan_new_items(&s, &org, &back, &reg(), Timestamp::now()).is_empty());
+        assert!(unknown_entries(&s, &back).is_empty());
+        // « Appliquer aux non affectés » ne le déplace pas non plus.
+        let plan = plan(
+            &s,
+            &org,
+            &back,
+            Scope::Unassigned,
+            None,
+            &reg(),
+            Timestamp::now(),
+        );
+        assert!(plan.is_empty());
+        assert_eq!(s.box_of(&ItemRef("photo.jpg".into())), Some(docs_id));
     }
 
     #[test]

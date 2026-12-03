@@ -5,7 +5,9 @@
 //! 500 ms), puis le dossier est relu et comparé à la lecture précédente :
 //! - **nouvel élément** : s'il n'est dans aucune boîte, rangé selon les règles si
 //!   « ranger les nouveaux éléments » est actif, sinon ajouté aux non affectés ;
-//! - **élément supprimé** : retiré des boîtes et des non affectés ;
+//! - **élément supprimé** : retiré des non affectés, mais gardé dans sa boîte (une
+//!   absence passagère, OneDrive ou Office, ne le fait pas changer de boîte ; le
+//!   bureau ne montre pas les éléments absents) ;
 //! - **élément renommé** : garde sa boîte et sa place. Le renommage est reconnu par les
 //!   événements du système (Windows les apparie) ou, à défaut, par la même taille et la
 //!   même date de modification ; un téléchargement qui se termine (`.crdownload` →
@@ -14,6 +16,12 @@
 //! Les commandes passent par [`super::organizer::send`] (relais vers le bureau), puis
 //! `Event::DesktopFilesChanged` est publié. Au démarrage, les éléments arrivés pendant
 //! que Tidy ne tournait pas sont traités comme nouveaux (s'il existe déjà une boîte).
+//!
+//! Les lectures et changements d'attributs ne forment pas de groupe ([`relevant`]).
+//! Sans événement pendant [`SAFETY_RESCAN`], le dossier est relu par sécurité. Une
+//! erreur du système, ou le dossier supprimé, recrée la surveillance après un délai
+//! croissant ([`RETRY_DELAYS`]), de même tant que le dossier n'est pas prêt au
+//! démarrage : la surveillance ne s'arrête jamais en silence.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -28,7 +36,7 @@ use tidy_core::events::{Event, EventBus};
 use tidy_core::model::{BoxKind, ItemRef};
 use tidy_core::organize;
 use tidy_core::rules::MatcherRegistry;
-use tidy_core::scan::{DesktopEntry, is_transient_name, scan_desktop};
+use tidy_core::scan::{DesktopEntry, is_hidden_name, is_transient_name, scan_desktop};
 use tidy_core::store::desktop_dirs;
 use tidy_core::{DesktopCommand, DesktopState, Settings, Store};
 
@@ -39,6 +47,28 @@ const DEBOUNCE: Duration = Duration::from_millis(500);
 /// Attente maximale d'un groupe (copie d'un gros dossier) avant de le traiter.
 const MAX_BATCH: Duration = Duration::from_secs(3);
 
+/// Sans aucun événement pendant ce temps, le dossier est relu quand même (événement
+/// perdu, surveillance devenue muette).
+const SAFETY_RESCAN: Duration = Duration::from_secs(60);
+/// Pauses avant de recréer la surveillance (erreur du système, dossier supprimé ou pas
+/// encore prêt à l'ouverture de session) : de plus en plus longues, jamais d'abandon.
+const RETRY_DELAYS: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+/// Une surveillance qui a tenu aussi longtemps repart, après une coupure, du premier
+/// délai.
+const STABLE: Duration = Duration::from_secs(300);
+
+/// Pause avant le `failures + 1`-ième nouvel essai.
+fn retry_delay(failures: usize) -> Duration {
+    RETRY_DELAYS[failures.min(RETRY_DELAYS.len() - 1)]
+}
+
 /// Lance la surveillance sur son propre fil.
 pub fn spawn(store: Store, bus: EventBus) {
     let dirs = desktop_dirs();
@@ -48,19 +78,76 @@ pub fn spawn(store: Store, bus: EventBus) {
     }
     let spawned = std::thread::Builder::new()
         .name("surveillance-bureau".into())
-        .spawn(move || {
-            if let Err(e) = run(&store, &bus, &dirs) {
-                log::error!("surveillance du bureau arrêtée : {e:#}");
-            }
-        });
+        .spawn(move || supervise(&store, &bus, &dirs));
     if let Err(e) = spawned {
         log::error!("surveillance du bureau impossible : {e}");
     }
 }
 
-/// `dirs` : le bureau de l'utilisateur, puis le bureau public (facultatif).
-fn run(store: &Store, bus: &EventBus, dirs: &[PathBuf]) -> Result<()> {
+/// Surveille sans jamais abandonner : chaque coupure (erreur de `notify`, dossier
+/// supprimé ou injoignable) recrée la surveillance après un délai croissant. La
+/// dernière lecture du dossier est gardée : les changements faits pendant la coupure
+/// sont repris à la relecture.
+fn supervise(store: &Store, bus: &EventBus, dirs: &[PathBuf]) {
+    let mut known: Option<Vec<DesktopEntry>> = None;
+    let mut failures = 0;
+    loop {
+        let started = Instant::now();
+        let e = watch(store, bus, dirs, &mut known);
+        if started.elapsed() >= STABLE {
+            failures = 0;
+        }
+        let delay = retry_delay(failures);
+        log::warn!(
+            "surveillance du bureau interrompue : {e:#} ; nouvel essai dans {} s",
+            delay.as_secs()
+        );
+        std::thread::sleep(delay);
+        failures += 1;
+    }
+}
+
+/// Un événement compte-t-il pour un groupe ? Les lectures (`Access`) et les
+/// changements d'attributs (`Modify(Metadata)` : OneDrive qui marque un fichier « en
+/// ligne seulement ») ne changent pas la liste des éléments ; un fichier caché
+/// (`desktop.ini`…) non plus.
+fn relevant(event: &notify::Event) -> bool {
+    if matches!(
+        event.kind,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
+    ) {
+        return false;
+    }
+    event.paths.is_empty()
+        || event.paths.iter().any(|p| {
+            p.file_name()
+                .is_none_or(|n| !is_hidden_name(&n.to_string_lossy()))
+        })
+}
+
+/// Une surveillance, jusqu'à sa coupure (rendue). `dirs` : le bureau de
+/// l'utilisateur, puis le bureau public (facultatif). `known` : dernière lecture du
+/// dossier, gardée d'une surveillance à la suivante.
+fn watch(
+    store: &Store,
+    bus: &EventBus,
+    dirs: &[PathBuf],
+    known: &mut Option<Vec<DesktopEntry>>,
+) -> anyhow::Error {
+    match try_watch(store, bus, dirs, known) {
+        Ok(never) => match never {},
+        Err(e) => e,
+    }
+}
+
+fn try_watch(
+    store: &Store,
+    bus: &EventBus,
+    dirs: &[PathBuf],
+    known: &mut Option<Vec<DesktopEntry>>,
+) -> Result<std::convert::Infallible> {
     let dir = &dirs[0];
+    anyhow::ensure!(dir.is_dir(), "{} introuvable", dir.display());
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);
@@ -77,43 +164,77 @@ fn run(store: &Store, bus: &EventBus, dirs: &[PathBuf]) -> Result<()> {
         }
     }
 
-    let mut known = scan_desktop(dirs).with_context(|| format!("lecture de {}", dir.display()))?;
-    catch_up(store, bus, &known);
+    let current = scan_desktop(dirs).with_context(|| format!("lecture de {}", dir.display()))?;
+    match known.take() {
+        // Premier démarrage : éléments arrivés pendant que Tidy ne tournait pas.
+        None => {
+            catch_up(store, bus, &current);
+            *known = Some(current);
+        }
+        // Après une coupure : changements faits entre-temps.
+        Some(old) => *known = Some(apply_changes(store, bus, old, current, &[])),
+    }
 
     loop {
-        // Premier événement d'un groupe, puis tous ceux qui suivent de près.
-        let Ok(first) = rx.recv() else {
-            return Ok(());
-        };
-        let started = Instant::now();
-        let mut events = vec![first];
-        loop {
-            let left = MAX_BATCH.saturating_sub(started.elapsed());
-            match rx.recv_timeout(DEBOUNCE.min(left)) {
-                Ok(event) => events.push(event),
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        // Premier événement utile d'un groupe, puis tous ceux qui suivent de près ;
+        // sans rien pendant [`SAFETY_RESCAN`], relecture par sécurité.
+        let mut events = Vec::new();
+        match rx.recv_timeout(SAFETY_RESCAN) {
+            Ok(Ok(event)) if !relevant(&event) => continue,
+            Ok(Ok(event)) => events.push(event),
+            Ok(Err(e)) => return Err(e).context("erreur de la surveillance"),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("surveillance fermée"),
+        }
+        if !events.is_empty() {
+            let started = Instant::now();
+            let mut last = Instant::now();
+            loop {
+                let quiet = DEBOUNCE.saturating_sub(last.elapsed());
+                let left = MAX_BATCH.saturating_sub(started.elapsed());
+                match rx.recv_timeout(quiet.min(left)) {
+                    Ok(Ok(event)) if relevant(&event) => {
+                        events.push(event);
+                        last = Instant::now();
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => return Err(e).context("erreur de la surveillance"),
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => anyhow::bail!("surveillance fermée"),
+                }
             }
         }
-        let hints = rename_hints(events.into_iter().filter_map(|e| match e {
-            Ok(event) => Some(event),
-            Err(e) => {
-                log::debug!("surveillance du bureau : {e}");
-                None
-            }
-        }));
-        let current = match scan_desktop(dirs) {
-            Ok(current) => current,
-            Err(e) => {
-                log::warn!("lecture de {} impossible : {e}", dir.display());
-                continue;
-            }
-        };
-        let changes = diff(&known, &current, &hints);
-        // État illisible un instant : les changements seront repris au prochain tour.
-        if changes.is_empty() || handle(store, bus, &changes) {
-            known = current;
-        }
+        let root_removed = events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::Remove(_)) && e.paths.iter().any(|p| p == dir));
+        anyhow::ensure!(
+            !root_removed && dir.is_dir(),
+            "{} supprimé ou déplacé",
+            dir.display()
+        );
+        let hints = rename_hints(events);
+        let current =
+            scan_desktop(dirs).with_context(|| format!("lecture de {}", dir.display()))?;
+        let old = known.take().unwrap_or_default();
+        *known = Some(apply_changes(store, bus, old, current, &hints));
+    }
+}
+
+/// Reporte les changements entre `old` et `current` ; rend la lecture à garder
+/// (`old` si l'état était illisible un instant : les changements seront repris au
+/// prochain tour).
+fn apply_changes(
+    store: &Store,
+    bus: &EventBus,
+    old: Vec<DesktopEntry>,
+    current: Vec<DesktopEntry>,
+    hints: &[(String, String)],
+) -> Vec<DesktopEntry> {
+    let changes = diff(&old, &current, hints);
+    if changes.is_empty() || handle(store, bus, &changes) {
+        current
+    } else {
+        old
     }
 }
 
@@ -308,10 +429,13 @@ fn diff(old: &[DesktopEntry], new: &[DesktopEntry], hints: &[(String, String)]) 
         added.remove(to.as_str());
         renamed.push((from, to));
     }
-    // Téléchargement terminé : l'élément définitif est nouveau.
+    // Téléchargement terminé : l'élément définitif est nouveau. Renommé en fichier de
+    // passage (Office qui enregistre : `Rapport.docx` → `~WRL0001.tmp`, puis un
+    // nouveau `Rapport.docx`) : l'élément a seulement disparu un instant et garde sa
+    // boîte.
     let mut changes = Changes::default();
     for (from, to) in renamed {
-        if is_transient_name(&from) {
+        if is_transient_name(&from) || is_transient_name(&to) {
             changes.removed.push(ItemRef(from));
             if let Some(entry) = new.iter().find(|e| e.info.name == to) {
                 changes.added.push(entry.clone());
@@ -394,6 +518,76 @@ mod tests {
         assert_eq!(changes.added, [entry("film.mp4", 9, 100)]);
     }
 
+    /// Office enregistre en renommant le document en fichier de passage, puis en
+    /// écrivant un nouveau document, parfois dans deux groupes différents : le
+    /// document garde sa boîte du début à la fin.
+    #[test]
+    fn office_save_keeps_the_box() {
+        let mut state = DesktopState::default();
+        let mut docs = DeskBox::new("Documents");
+        docs.tabs[0].items = vec![r("Rapport.docx")];
+        let docs_id = docs.id;
+        let images = DeskBox::new("Images");
+        state.rules = vec![Rule::category(images.id, Category::Document)];
+        state.boxes = vec![docs, images];
+        let settings = Settings::default();
+
+        // Premier groupe : renommé en `~WRL0001.tmp` (annoncé par le système).
+        let old = [entry("Rapport.docx", 10, 100)];
+        let mid = [entry("~WRL0001.tmp", 10, 100)];
+        let hints = [("Rapport.docx".into(), "~WRL0001.tmp".into())];
+        let changes = diff(&old, &mid, &hints);
+        assert!(changes.renamed.is_empty());
+        assert_eq!(changes.removed, [r("Rapport.docx")]);
+        let mut view = state.clone();
+        plan(&mut view, &settings, &changes, Timestamp::now());
+        assert_eq!(view.box_of(&r("Rapport.docx")), Some(docs_id));
+
+        // Second groupe : le nouveau document arrive, le fichier de passage part.
+        let new = [entry("Rapport.docx", 11, 200)];
+        let changes = diff(&mid, &new, &[]);
+        let commands = plan(&mut view, &settings, &changes, Timestamp::now());
+        assert!(commands.is_empty(), "{commands:?}");
+        assert_eq!(view.box_of(&r("Rapport.docx")), Some(docs_id));
+        assert!(view.unassigned.is_empty());
+    }
+
+    #[test]
+    fn access_and_attribute_events_do_not_count() {
+        let ev = |kind, path: &str| notify::Event {
+            kind,
+            paths: vec![PathBuf::from(path)],
+            attrs: Default::default(),
+        };
+        use notify::event::{AccessKind, CreateKind, MetadataKind};
+        assert!(!relevant(&ev(
+            EventKind::Access(AccessKind::Any),
+            "/b/a.txt"
+        )));
+        assert!(!relevant(&ev(
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            "/b/a.txt"
+        )));
+        assert!(!relevant(&ev(
+            EventKind::Create(CreateKind::Any),
+            "/b/desktop.ini"
+        )));
+        assert!(relevant(&ev(
+            EventKind::Create(CreateKind::Any),
+            "/b/a.txt"
+        )));
+        assert!(relevant(&ev(
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            "/b/a.txt"
+        )));
+    }
+
+    #[test]
+    fn retry_delays_grow_and_stay_capped() {
+        let delays: Vec<u64> = (0..8).map(|i| retry_delay(i).as_secs()).collect();
+        assert_eq!(delays, [1, 2, 5, 10, 30, 60, 60, 60]);
+    }
+
     #[test]
     fn rename_hints_pair_from_and_to() {
         let ev = |kind, paths: &[&str]| notify::Event {
@@ -446,7 +640,7 @@ mod tests {
         assert_eq!(applied, view);
         assert_eq!(
             applied.find_box(docs_id).unwrap().tabs[0].items,
-            [r("neuf.pdf"), r("garde.pdf")]
+            [r("neuf.pdf"), r("garde.pdf"), r("supprimé.pdf")]
         );
         assert_eq!(applied.box_of(&r("photo.jpg")), Some(images_id));
         assert_eq!(applied.unassigned, [r("notes")]);

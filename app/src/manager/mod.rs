@@ -274,8 +274,11 @@ impl Manager {
     /// Enregistre les réglages et prévient l'agent.
     pub fn save(&mut self) {
         self.settings_dirty = false;
-        match self.store.save(&self.settings) {
-            Ok(()) => {
+        // Sous le verrou de `config.json` : jamais en même temps qu'une modification
+        // de l'agent ou du bureau.
+        let settings = &self.settings;
+        match self.store.update(|s: &mut Settings| *s = settings.clone()) {
+            Ok(_) => {
                 crate::lang::apply(self.settings.language);
                 if ipc::request(&self.store, &Request::ReloadSettings).is_err() {
                     self.error = Some(t!("error.agent_unreachable").into());

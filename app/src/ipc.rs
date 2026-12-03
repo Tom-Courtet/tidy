@@ -15,6 +15,7 @@
 //! disparaître (fin du flux).
 
 use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -196,11 +197,42 @@ pub fn serve(
 ) -> Result<()> {
     let handle = std::sync::Arc::new(handle);
     let auth = std::sync::Arc::new(auth);
+    let active = std::sync::Arc::new(AtomicUsize::new(0));
     thread::Builder::new()
         .name("tidy-ipc".into())
         .spawn(move || {
+            let mut accept_errors = Throttle::default();
+            let mut refused = Throttle::default();
             for stream in listener.incoming() {
-                let Ok(stream) = stream else { continue };
+                let stream = match stream {
+                    Ok(stream) => {
+                        accept_errors.reset();
+                        stream
+                    }
+                    Err(e) => {
+                        // Erreur passagère du système (ressources, réseau coupé par un
+                        // VPN…) : pause croissante, journal limité, jamais de boucle
+                        // folle ni d'arrêt.
+                        let (pause, log_now) = accept_errors.failed();
+                        if let Some(skipped) = log_now {
+                            log::warn!(
+                                "socket : connexion impossible à accepter : {e} ({skipped} autre(s) depuis le dernier message)"
+                            );
+                        }
+                        thread::sleep(pause);
+                        continue;
+                    }
+                };
+                if active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                    if let (_, Some(skipped)) = refused.failed() {
+                        log::warn!(
+                            "socket : plus de {MAX_CONNECTIONS} connexions ouvertes, connexion refusée ({skipped} autre(s) depuis le dernier message)"
+                        );
+                    }
+                    continue;
+                }
+                refused.reset();
+                let slot = Slot::take(&active);
                 let handle = std::sync::Arc::clone(&handle);
                 let auth = std::sync::Arc::clone(&auth);
                 let bus = bus.clone();
@@ -208,6 +240,7 @@ pub fn serve(
                     thread::Builder::new()
                         .name("tidy-ipc-conn".into())
                         .spawn(move || {
+                            let _slot = slot;
                             if let Err(e) = serve_one(stream, &auth, &bus, &*handle) {
                                 log::warn!("requête sur le socket : {e:#}");
                             }
@@ -219,6 +252,64 @@ pub fn serve(
         })
         .context("fil du socket")?;
     Ok(())
+}
+
+/// Connexions servies en même temps, au plus (abonnés compris : bureau, fenêtre
+/// principale, recherche, lecteur des fonds…).
+const MAX_CONNECTIONS: usize = 32;
+
+/// Place occupée par une connexion, rendue quand son fil se termine.
+struct Slot(std::sync::Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(active: &std::sync::Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(std::sync::Arc::clone(active))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Échecs répétés : pause croissante (de 50 ms à 1 s) et journal au plus toutes les
+/// [`Throttle::LOG_EVERY`].
+#[derive(Debug, Default)]
+struct Throttle {
+    failures: u32,
+    logged_at: Option<std::time::Instant>,
+    skipped: usize,
+}
+
+impl Throttle {
+    const FIRST_PAUSE: Duration = Duration::from_millis(50);
+    const MAX_PAUSE: Duration = Duration::from_secs(1);
+    const LOG_EVERY: Duration = Duration::from_secs(10);
+
+    /// Note un échec : pause à faire, et `Some(échecs non notés depuis)` s'il faut le
+    /// noter au journal.
+    fn failed(&mut self) -> (Duration, Option<usize>) {
+        let pause = Self::FIRST_PAUSE
+            .saturating_mul(1 << self.failures.min(5))
+            .min(Self::MAX_PAUSE);
+        self.failures += 1;
+        let log_now = self
+            .logged_at
+            .is_none_or(|t| t.elapsed() >= Self::LOG_EVERY);
+        if log_now {
+            self.logged_at = Some(std::time::Instant::now());
+            (pause, Some(std::mem::take(&mut self.skipped)))
+        } else {
+            self.skipped += 1;
+            (pause, None)
+        }
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
 }
 
 fn serve_one(
@@ -525,6 +616,31 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    /// Échecs répétés d'`accept` : pause de 50 ms à 1 s, un message au plus toutes
+    /// les 10 s.
+    #[test]
+    fn accept_errors_are_throttled() {
+        let mut t = Throttle::default();
+        let first = t.failed();
+        assert_eq!(first, (Duration::from_millis(50), Some(0)));
+        let pauses: Vec<u128> = (0..6).map(|_| t.failed().0.as_millis()).collect();
+        assert_eq!(pauses, [100, 200, 400, 800, 1000, 1000]);
+        assert_eq!(t.skipped, 6, "pas de message avant 10 s");
+        t.reset();
+        assert_eq!(t.failed().0, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn connection_slots_are_given_back() {
+        let active = std::sync::Arc::new(AtomicUsize::new(0));
+        let a = Slot::take(&active);
+        let b = Slot::take(&active);
+        assert_eq!(active.load(Ordering::Acquire), 2);
+        drop(a);
+        std::thread::spawn(move || drop(b)).join().unwrap();
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn requests_and_subscriptions_work() {
