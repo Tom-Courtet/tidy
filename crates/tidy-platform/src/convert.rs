@@ -4,6 +4,8 @@
 // Chaque OS n'en utilise qu'une partie.
 #![allow(dead_code)]
 
+use std::time::{Duration, Instant};
+
 use tidy_core::geometry::{Point, Rect};
 
 use crate::ResizeStep;
@@ -211,6 +213,81 @@ pub fn shell_path(path: &str) -> String {
     }
 }
 
+/// Que faire après un premier essai d'ouverture refusé (`ShellExecuteExW` avec le
+/// dossier de travail, sans message de Windows) ?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenRetry {
+    /// Nouvel essai **sans** dossier de travail : le dossier est injoignable (lecteur
+    /// ou partage réseau, VPN) ; l'Explorateur lance quand même le raccourci.
+    WithoutDir,
+    /// Nouvel essai avec le même dossier, messages de Windows permis : fichier sans
+    /// appli associée, Windows propose alors « Ouvrir avec ».
+    ShowError,
+    /// Pas de nouvel essai : l'erreur est rendue telle quelle.
+    No,
+}
+
+/// Au-delà, le premier essai a déjà fait attendre l'utilisateur : pas de second.
+pub const OPEN_RETRY_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Décide du second essai d'ouverture d'après le code d'erreur Windows du premier
+/// (`None` : inconnu) et sa durée. Jamais après un refus de l'utilisateur
+/// (`ERROR_CANCELLED`, contrôle de compte d'utilisateur refusé) : il reverrait la
+/// question.
+pub fn open_retry(code: Option<i32>, took: Duration) -> OpenRetry {
+    /// ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_BAD_NETPATH,
+    /// ERROR_BAD_NET_NAME, ERROR_DIRECTORY.
+    const DIR_ERRORS: [i32; 5] = [2, 3, 53, 67, 267];
+    /// ERROR_NO_ASSOCIATION.
+    const NO_ASSOCIATION: i32 = 1155;
+    if took > OPEN_RETRY_MAX_WAIT {
+        return OpenRetry::No;
+    }
+    match code {
+        Some(code) if DIR_ERRORS.contains(&code) => OpenRetry::WithoutDir,
+        Some(NO_ASSOCIATION) => OpenRetry::ShowError,
+        _ => OpenRetry::No,
+    }
+}
+
+/// Disposition des icônes du bureau gardée en mémoire : un test de position par appui
+/// sans interroger l'Explorateur (une centaine d'appels COM) à chaque fois.
+#[derive(Debug, Clone)]
+pub struct IconLayout {
+    /// Heure de la lecture.
+    pub read_at: Instant,
+    /// Espacement des icônes (largeur, hauteur d'une case), en pixels.
+    pub spacing: (i32, i32),
+    /// Coin haut gauche de chaque icône, en coordonnées de la liste des icônes.
+    pub positions: Vec<(i32, i32)>,
+}
+
+impl IconLayout {
+    /// Durée de validité d'une lecture.
+    pub const MAX_AGE: Duration = Duration::from_secs(10);
+
+    /// Lecture assez récente pour servir ?
+    pub fn fresh(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.read_at) < Self::MAX_AGE
+    }
+
+    /// Une icône occupe-t-elle ce point (coordonnées de la liste des icônes) ?
+    pub fn hit(&self, x: i32, y: i32) -> bool {
+        let (w, h) = (self.spacing.0.max(1), self.spacing.1.max(1));
+        self.positions
+            .iter()
+            .any(|&(px, py)| (px..px + w).contains(&x) && (py..py + h).contains(&y))
+    }
+}
+
+/// Double-clic sur le bureau : tombé sur le vide ? Icônes masquées (`view_visible`
+/// faux) : oui, il n'y a rien d'autre. Sinon, seulement si la liste a répondu qu'aucune
+/// icône n'est sélectionnée ; sans réponse (Explorateur lent), non : mieux vaut rater
+/// un double-clic que créer une boîte sur le double-clic d'une icône.
+pub fn empty_click(view_visible: bool, selected: Option<usize>) -> bool {
+    !view_visible || selected == Some(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +461,58 @@ mod tests {
         );
         assert_eq!(shell_path(r"\\?\UNC\srv\share\f"), r"\\srv\share\f");
         assert_eq!(shell_path(r"C:\a"), r"C:\a");
+    }
+
+    #[test]
+    fn open_is_retried_without_dir_only_for_unreachable_dirs() {
+        let quick = Duration::from_millis(300);
+        for code in [2, 3, 53, 67, 267] {
+            assert_eq!(open_retry(Some(code), quick), OpenRetry::WithoutDir);
+        }
+        // Contrôle de compte refusé : jamais de nouvelle question.
+        assert_eq!(open_retry(Some(1223), quick), OpenRetry::No);
+        // Accès refusé, code inconnu : pas de nouvel essai.
+        assert_eq!(open_retry(Some(5), quick), OpenRetry::No);
+        assert_eq!(open_retry(None, quick), OpenRetry::No);
+        // Sans appli associée : Windows propose « Ouvrir avec ».
+        assert_eq!(open_retry(Some(1155), quick), OpenRetry::ShowError);
+        // Premier essai déjà long : pas de second.
+        let slow = Duration::from_secs(6);
+        assert_eq!(open_retry(Some(53), slow), OpenRetry::No);
+        assert_eq!(open_retry(Some(1155), slow), OpenRetry::No);
+    }
+
+    #[test]
+    fn icon_layout_hit_and_age() {
+        let now = Instant::now();
+        let layout = IconLayout {
+            read_at: now,
+            spacing: (80, 100),
+            positions: vec![(0, 0), (0, 100), (400, 300)],
+        };
+        assert!(layout.hit(10, 10));
+        assert!(layout.hit(79, 199));
+        assert!(layout.hit(450, 350));
+        assert!(!layout.hit(80, 10));
+        assert!(!layout.hit(200, 200));
+        assert!(layout.fresh(now + Duration::from_secs(9)));
+        assert!(!layout.fresh(now + Duration::from_secs(10)));
+        // Espacement nul : une case d'un pixel.
+        let tiny = IconLayout {
+            spacing: (0, 0),
+            ..layout
+        };
+        assert!(tiny.hit(400, 300));
+        assert!(!tiny.hit(401, 300));
+    }
+
+    #[test]
+    fn double_click_is_on_empty_desktop_only_when_known() {
+        // Icônes masquées : toujours le vide.
+        assert!(empty_click(false, None));
+        assert!(empty_click(true, Some(0)));
+        assert!(!empty_click(true, Some(2)));
+        // Explorateur sans réponse : pas de boîte.
+        assert!(!empty_click(true, None));
     }
 }

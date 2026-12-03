@@ -7,8 +7,8 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_SIZING;
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SIZING};
 
 use super::window;
 use crate::ResizeStep;
@@ -67,6 +67,16 @@ unsafe extern "system" fn snap_on_sizing(
         let edges = [rect.left, rect.top, rect.right, rect.bottom];
         let snapped = snap_sizing(edges, wparam as u32, &step, scale);
         [rect.left, rect.top, rect.right, rect.bottom] = snapped;
+    }
+    if msg == WM_NCDESTROY {
+        // Fenêtre détruite : son pas est oublié (une autre fenêtre peut recevoir la même
+        // poignée) et la sous-classe retirée, comme le demande la documentation.
+        STEPS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(h, _)| *h != hwnd as usize);
+        // SAFETY: retire notre propre sous-classe de cette fenêtre, sur son thread.
+        unsafe { RemoveWindowSubclass(hwnd, Some(snap_on_sizing), SUBCLASS_ID) };
     }
     // SAFETY: on passe le relais à la procédure suivante, avec les mêmes arguments.
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }

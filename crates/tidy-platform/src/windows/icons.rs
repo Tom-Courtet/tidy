@@ -8,10 +8,12 @@
 //! l'Explorateur : l'Explorateur fait lui-même le travail, à notre demande.
 //!
 //! Chaque appel ouvre sa propre session COM sur le thread courant (mode « appartement »,
-//! comme le thread de l'interface) ; si le thread est déjà initialisé autrement, on
-//! s'en accommode.
+//! comme le thread de l'interface) et la referme à la fin ([`ComGuard`]) ; si le thread
+//! est déjà initialisé autrement, on s'en accommode.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use tidy_core::geometry::Point;
@@ -19,7 +21,7 @@ use tidy_core::icon_stash::{DesktopIcons, IconPos};
 use windows::Win32::Foundation::{POINT, S_OK};
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    IServiceProvider,
+    CoUninitialize, IServiceProvider,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
@@ -31,6 +33,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{Interface, PWSTR};
 
+use crate::convert::IconLayout;
+
 /// Icônes du bureau de l'Explorateur.
 pub struct ExplorerIcons;
 
@@ -41,9 +45,35 @@ pub(super) fn com_init() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 }
 
-/// Vue des icônes du bureau.
+/// Session COM ouverte sur ce fil le temps d'un appel, refermée à la fin si
+/// `CoInitializeEx` l'a acceptée (`S_OK`, ou `S_FALSE` si elle l'était déjà : le
+/// compteur de COM est alors simplement rééquilibré). Pour les fils éphémères : sans
+/// elle, chacun laisserait une session COM ouverte derrière lui. À déclarer **avant**
+/// les objets COM de l'appel, pour qu'elle soit refermée après eux.
+#[must_use]
+pub(super) struct ComGuard(bool);
+
+impl ComGuard {
+    pub(super) fn init() -> Self {
+        // SAFETY: appel sans pointeur ; RPC_E_CHANGED_MODE (fil déjà en mode
+        // « multithread ») est une erreur : rien à refermer.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: équilibre le CoInitializeEx réussi de `init`, sur le même fil (la
+            // garde reste sur la pile de l'appel qui l'a créée).
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Vue des icônes du bureau. COM doit être initialisé par l'appelant ([`ComGuard`]).
 fn folder_view() -> Result<IFolderView> {
-    com_init();
     // SAFETY: appels COM documentés, dans l'ordre de la méthode de Raymond Chen ; les
     // VARIANT sont initialisés (VT_I4 pour l'emplacement, vide pour la racine).
     unsafe {
@@ -138,11 +168,12 @@ fn paths(view: &IFolderView, pidls: &[Pidl]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-/// Toutes les icônes : (élément, chemin, position).
+/// Toutes les icônes : (élément, chemin, position). Garde au passage leur disposition
+/// pour [`icon_at`].
 fn list(view: &IFolderView) -> Result<Vec<(Pidl, PathBuf, IconPos)>> {
     let pidls = pidls(view, SVGIO_ALLVIEW)?;
     let paths = paths(view, &pidls)?;
-    pidls
+    let items: Vec<(Pidl, PathBuf, IconPos)> = pidls
         .into_iter()
         .zip(paths)
         .map(|(pidl, path)| {
@@ -150,30 +181,66 @@ fn list(view: &IFolderView) -> Result<Vec<(Pidl, PathBuf, IconPos)>> {
             let pos = unsafe { view.GetItemPosition(pidl.0)? };
             Ok((pidl, path, IconPos { x: pos.x, y: pos.y }))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    let positions = items.iter().map(|(_, _, p)| (p.x, p.y)).collect();
+    if let Err(e) = remember_layout(view, positions) {
+        log::debug!("espacement des icônes illisible : {e:#}");
+    }
+    Ok(items)
+}
+
+/// Dernière disposition des icônes lue (par [`list`] ou [`icon_at`]) : évite une
+/// centaine d'appels COM vers l'Explorateur à chaque appui sur le bureau.
+static LAYOUT: Mutex<Option<IconLayout>> = Mutex::new(None);
+
+/// Lit l'espacement des icônes et garde la disposition (`positions` vient d'être lu).
+fn remember_layout(view: &IFolderView, positions: Vec<(i32, i32)>) -> Result<IconLayout> {
+    let mut spacing = POINT::default();
+    // SAFETY: sortie locale ; méthode de la vue de l'appelant.
+    unsafe { view.GetSpacing(&mut spacing)? };
+    let layout = IconLayout {
+        read_at: Instant::now(),
+        spacing: (spacing.x, spacing.y),
+        positions,
+    };
+    *LAYOUT.lock().unwrap_or_else(|p| p.into_inner()) = Some(layout.clone());
+    Ok(layout)
+}
+
+/// Oublie la disposition gardée : une icône vient d'être déplacée.
+pub(super) fn forget_layout() {
+    *LAYOUT.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 /// Une icône du bureau occupe-t-elle ce point (coordonnées de la liste des icônes) ?
 /// Calculé d'après la position et l'espacement des icônes, sans attendre que
-/// l'Explorateur ait traité le clic (sa sélection peut arriver tard).
+/// l'Explorateur ait traité le clic (sa sélection peut arriver tard). D'après la
+/// disposition gardée si elle a moins de [`IconLayout::MAX_AGE`], sinon relue.
 pub(super) fn icon_at(x: i32, y: i32) -> Result<bool> {
-    let view = folder_view()?;
-    let mut spacing = POINT::default();
-    // SAFETY: sortie locale ; méthode de la vue obtenue ci-dessus.
-    unsafe { view.GetSpacing(&mut spacing)? };
-    let (w, h) = (spacing.x.max(1), spacing.y.max(1));
-    for pidl in pidls(&view, SVGIO_ALLVIEW)? {
-        // SAFETY: élément de cette vue, gardé en vie par `pidl` pendant l'appel.
-        let pos = unsafe { view.GetItemPosition(pidl.0)? };
-        if (pos.x..pos.x + w).contains(&x) && (pos.y..pos.y + h).contains(&y) {
-            return Ok(true);
+    {
+        let layout = LAYOUT.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(layout) = layout.as_ref()
+            && layout.fresh(Instant::now())
+        {
+            return Ok(layout.hit(x, y));
         }
     }
-    Ok(false)
+    let _com = ComGuard::init();
+    let view = folder_view()?;
+    let positions = pidls(&view, SVGIO_ALLVIEW)?
+        .iter()
+        .map(|pidl| {
+            // SAFETY: élément de cette vue, gardé en vie par `pidl` pendant l'appel.
+            let pos = unsafe { view.GetItemPosition(pidl.0)? };
+            Ok((pos.x, pos.y))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(remember_layout(&view, positions)?.hit(x, y))
 }
 
 /// Chemins complets (noms d'analyse) des icônes sélectionnées sur le bureau.
 pub(super) fn selected() -> Result<Vec<PathBuf>> {
+    let _com = ComGuard::init();
     let view = folder_view()?;
     // Rien de sélectionné : certaines versions de Windows répondent par une erreur.
     let Ok(pidls) = pidls(&view, SVGIO_SELECTION) else {
@@ -189,6 +256,7 @@ fn same(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 impl DesktopIcons for ExplorerIcons {
     fn positions(&self) -> Result<Vec<(PathBuf, IconPos)>> {
+        let _com = ComGuard::init();
         let view = folder_view()?;
         Ok(list(&view)?
             .into_iter()
@@ -197,6 +265,7 @@ impl DesktopIcons for ExplorerIcons {
     }
 
     fn move_icons(&self, moves: &[(PathBuf, IconPos)]) -> Result<()> {
+        let _com = ComGuard::init();
         let view = folder_view()?;
         let items = list(&view)?;
         let mut pidls: Vec<*const ITEMIDLIST> = Vec::new();
@@ -210,6 +279,8 @@ impl DesktopIcons for ExplorerIcons {
         if pidls.is_empty() {
             return Ok(());
         }
+        // Les positions lues par `list` ne vaudront plus.
+        forget_layout();
         // SAFETY: `pidls` et `points` ont la même longueur et vivent pendant l'appel ;
         // les éléments appartiennent à cette vue (`items` les garde en vie).
         unsafe {
@@ -229,6 +300,7 @@ impl DesktopIcons for ExplorerIcons {
     }
 
     fn auto_arrange(&self) -> Result<bool> {
+        let _com = ComGuard::init();
         let view: IFolderView2 = folder_view()?.cast()?;
         // SAFETY: lecture des options de la vue.
         let flags = unsafe { view.GetCurrentFolderFlags()? };
@@ -240,6 +312,7 @@ impl DesktopIcons for ExplorerIcons {
     }
 
     fn snap_to_grid(&self) -> Result<bool> {
+        let _com = ComGuard::init();
         let view: IFolderView2 = folder_view()?.cast()?;
         // SAFETY: lecture des options de la vue.
         let flags = unsafe { view.GetCurrentFolderFlags()? };
@@ -257,6 +330,7 @@ impl DesktopIcons for ExplorerIcons {
 
 /// Change une seule option de la vue du bureau.
 fn set_flag(bit: u32, on: bool) -> Result<()> {
+    let _com = ComGuard::init();
     let view: IFolderView2 = folder_view()?.cast()?;
     // SAFETY: le masque limite le changement au seul bit demandé.
     unsafe { view.SetCurrentFolderFlags(bit, if on { bit } else { 0 })? };

@@ -52,13 +52,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MENUCHAR, WM_NULL,
 };
 
-use super::icons::{Pidl, com_init};
+use super::icons::{ComGuard, Pidl, com_init};
 use super::{desktop, from_wide, screens, wide, window};
 use crate::convert::{apply_icon_mask, bgra_to_rgba, expand_env, icon_side, shell_path};
 use crate::{FileDragEnd, IconImage};
 
 /// `CMIC_MASK_UNICODE` (shobjidl.h) : les champs `…W` de la commande sont remplis.
 const CMIC_MASK_UNICODE: u32 = 0x0000_4000;
+/// `CMIC_MASK_ASYNCOK` (shobjidl.h) : la commande peut se terminer après le retour.
+const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 /// `HRESULT_FROM_WIN32(ERROR_CANCELLED)` : l'utilisateur a annulé (confirmation…).
 const CANCELLED: i32 = 0x8007_04C7_u32 as i32;
 /// Identifiants des commandes du Shell dans notre menu : de 1 à 0x7FFF.
@@ -301,7 +303,8 @@ pub fn working_dir(path: &Path) -> Option<PathBuf> {
 
 /// Dossier de travail d'un raccourci : le sien, sinon celui de sa cible.
 fn link_dir(path: &Path) -> Result<PathBuf> {
-    com_init();
+    // Appelé depuis le fil d'ouverture, éphémère : session COM refermée à la fin.
+    let _com = ComGuard::init();
     let link = load_link(path)?;
     let mut dir = [0u16; 1024];
     // SAFETY: tampon local.
@@ -488,7 +491,11 @@ pub fn show_menu(window_title: &str, paths: &[PathBuf]) -> Result<bool> {
     // SAFETY: fenêtre et menu valides ; la fenêtre au premier plan ferme le menu quand
     // on clique ailleurs (KB135788), le message vide qui suit le confirme.
     let command = unsafe {
-        SetForegroundWindow(hwnd.0);
+        if SetForegroundWindow(hwnd.0) == 0 {
+            // Le menu s'ouvre quand même, mais un clic ailleurs risque de ne pas le
+            // fermer.
+            log::info!("menu du Shell : Windows refuse le premier plan à la boîte");
+        }
         let command = TrackPopupMenuEx(
             popup.0,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -506,7 +513,9 @@ pub fn show_menu(window_title: &str, paths: &[PathBuf]) -> Result<bool> {
         return Ok(true);
     }
     let offset = (command as u32 - FIRST_COMMAND) as usize;
-    let mut mask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+    // ASYNCOK : la commande peut se poursuivre sur un fil de l'extension qui la
+    // traite, sans retenir le fil de l'interface (et ses boîtes) jusqu'à la fin.
+    let mut mask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK;
     // État des touches au moment du choix, pas à l'ouverture du menu. Jamais Maj pour
     // « Supprimer » : Maj transmise rendrait la suppression définitive ; Tidy ne passe
     // que par la corbeille.
@@ -614,6 +623,9 @@ struct DropSource {
     from_desktop: bool,
     /// Point du lâcher sur le bureau (pixels physiques), si le dépôt y a été annulé.
     on_desktop: Rc<Cell<Option<windows_sys::Win32::Foundation::POINT>>>,
+    /// La boucle du glisser a-t-elle vu le bouton enfoncé au moins une fois ? Sinon, un
+    /// bouton relevé n'est pas un lâcher : il l'était déjà avant la boucle.
+    seen_down: Cell<bool>,
 }
 
 /// Le bouton principal de la souris est-il **physiquement** enfoncé ? L'état vu par
@@ -646,7 +658,14 @@ impl IDropSource_Impl for DropSource_Impl {
                 log::info!("glisser-déposer : bouton relâché sans être vu, glisser annulé");
                 return DRAGDROP_S_CANCEL;
             }
+            self.seen_down.set(true);
             return S_OK;
+        }
+        // Bouton jamais vu enfoncé : relâché avant même la boucle. Annulé plutôt que
+        // déposé là où se trouve la souris.
+        if !self.seen_down.get() {
+            log::info!("glisser-déposer : bouton jamais vu enfoncé, glisser annulé");
+            return DRAGDROP_S_CANCEL;
         }
         if self.from_desktop {
             let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
@@ -696,10 +715,18 @@ pub fn start_drag(window_title: &str, paths: &[PathBuf]) -> Result<FileDragEnd> 
     }
     let pidls = pidls(paths)?;
     let data = data_object(&pidls)?;
+    // Encore une fois, juste avant la boucle : préparer les éléments (Shell, réseau,
+    // OneDrive) a pu prendre le temps d'un relâchement.
+    if !primary_button_down() {
+        log::info!("glisser-déposer non lancé : bouton relâché pendant la préparation");
+        release_button(hwnd.0);
+        return Ok(FileDragEnd::Done);
+    }
     let on_desktop = Rc::new(Cell::new(None));
     let source: IDropSource = DropSource {
         from_desktop: all_on_desktop(paths),
         on_desktop: on_desktop.clone(),
+        seen_down: Cell::new(false),
     }
     .into();
     // La cible choisit : déplacer (même disque), copier ou créer un raccourci. Tidy ne
