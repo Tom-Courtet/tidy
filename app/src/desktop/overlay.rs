@@ -185,9 +185,11 @@ impl Overlay {
                     if let Some(kind) = menu::draw(&mut child, entries.as_deref().unwrap_or(&[])) {
                         match kind {
                             EntryKind::Open(p) => *page = p,
+                            // « Ranger ici » : le menu reste ouvert pour cocher ou
+                            // décocher plusieurs catégories à la suite.
                             EntryKind::Do(action) => {
+                                close = *page != Page::RulesTargets;
                                 out.push(action);
-                                close = true;
                             }
                         }
                     }
