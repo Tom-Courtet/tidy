@@ -4,7 +4,9 @@
 //! Tout est pur (aucun fichier touché, sauf [`validate_new_name`] qui regarde si le nom
 //! est libre) et testé.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use tidy_core::DesktopCommand;
 use tidy_core::DesktopState;
@@ -70,11 +72,33 @@ pub fn forget_items(state: &mut DesktopState, names: &[String]) {
     }
 }
 
-/// Oublie les icônes hors boîte dont le fichier n'existe plus. Rend `true` si l'état a
-/// changé.
-pub fn prune_loose(state: &mut DesktopState, exists: impl Fn(&str) -> bool) -> bool {
+/// Délai avant d'oublier une icône hors boîte dont le fichier a disparu : une
+/// synchronisation (OneDrive) ou un enregistrement par remplacement retire un fichier
+/// un instant ; sa place sur le bureau ne doit pas être perdue pour autant.
+pub const LOOSE_GRACE: Duration = Duration::from_secs(120);
+
+/// Oublie les icônes hors boîte dont le fichier n'existe plus depuis au moins `grace`.
+/// `missing` (en mémoire seulement) note depuis quand chaque élément est absent. Rend
+/// `true` si l'état a changé.
+pub fn prune_loose(
+    state: &mut DesktopState,
+    exists: impl Fn(&str) -> bool,
+    missing: &mut HashMap<String, Instant>,
+    now: Instant,
+    grace: Duration,
+) -> bool {
+    // Revenus : plus rien à surveiller (une absence suivante repartira de zéro).
+    missing.retain(|name, _| !exists(name));
     let before = state.loose.len();
-    state.loose.retain(|item, _| exists(&item.0));
+    state.loose.retain(|item, _| {
+        if exists(&item.0) {
+            return true;
+        }
+        let since = *missing.entry(item.0.clone()).or_insert(now);
+        now.saturating_duration_since(since) < grace
+    });
+    // Oubliés, ou plus hors boîte : plus rien à surveiller.
+    missing.retain(|name, _| state.loose.contains_key(&ItemRef(name.clone())));
     state.loose.len() != before
 }
 
@@ -263,6 +287,63 @@ mod tests {
         );
     }
 
+    /// Absence passagère (OneDrive) : la place de l'icône hors boîte est gardée ;
+    /// oubliée seulement après le délai de grâce.
+    #[test]
+    fn a_brief_absence_keeps_the_loose_icon() {
+        let mut state = DesktopState::default();
+        let b = DeskBox::new("A");
+        let id = b.id;
+        state.boxes.push(b);
+        assign_to_tab(&mut state, &s(&["x"]), id, 0, None);
+        remove_from_box(&mut state, &s(&["x"]));
+        let mut missing = HashMap::new();
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(120);
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Absent, puis revenu : rien d'oublié, plus rien de surveillé.
+        assert!(!prune_loose(
+            &mut state,
+            |_| false,
+            &mut missing,
+            at(0),
+            grace
+        ));
+        assert!(!prune_loose(
+            &mut state,
+            |_| true,
+            &mut missing,
+            at(60),
+            grace
+        ));
+        assert!(missing.is_empty());
+        // Absent de nouveau : le délai repart de là.
+        assert!(!prune_loose(
+            &mut state,
+            |_| false,
+            &mut missing,
+            at(100),
+            grace
+        ));
+        assert!(!prune_loose(
+            &mut state,
+            |_| false,
+            &mut missing,
+            at(200),
+            grace
+        ));
+        assert!(state.loose.contains_key(&ItemRef("x".into())));
+        assert!(prune_loose(
+            &mut state,
+            |_| false,
+            &mut missing,
+            at(220),
+            grace
+        ));
+        assert!(state.loose.is_empty());
+        assert!(missing.is_empty());
+    }
+
     #[test]
     fn removing_and_forgetting() {
         let mut state = DesktopState::default();
@@ -272,9 +353,23 @@ mod tests {
         assign_to_tab(&mut state, &s(&["x", "y"]), id, 0, None);
         remove_from_box(&mut state, &s(&["x"]));
         assert!(state.loose.contains_key(&ItemRef("x".into())));
-        assert!(!prune_loose(&mut state, |n| n == "x"));
-        assert!(prune_loose(&mut state, |_| false));
+        let (mut missing, now) = (HashMap::new(), Instant::now());
+        assert!(!prune_loose(
+            &mut state,
+            |n| n == "x",
+            &mut missing,
+            now,
+            Duration::ZERO
+        ));
+        assert!(prune_loose(
+            &mut state,
+            |_| false,
+            &mut missing,
+            now,
+            Duration::ZERO
+        ));
         assert!(state.loose.is_empty());
+        assert!(missing.is_empty());
         forget_items(&mut state, &s(&["x", "y"]));
         assert!(state.loose.is_empty());
         assert!(state.find_box(id).unwrap().tabs[0].items.is_empty());

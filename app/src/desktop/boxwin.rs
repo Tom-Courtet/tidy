@@ -310,7 +310,7 @@ pub fn draw(
         out.push(Action::BoxMenu { b: id });
     }
     // Sans barre de titre : on déplace la boîte par son fond (pas si elle est gelée).
-    if background.drag_started() && !b.frozen && !on_edge {
+    if background.drag_started() && !b.frozen && !on_edge && primary_held(&ctx) {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     result.body = Some(body);
@@ -451,7 +451,7 @@ fn title_bar(
         }
     }
     // Gelée : la barre ne déplace plus la boîte.
-    if drag.drag_started() && !b.frozen {
+    if drag.drag_started() && !b.frozen && primary_held(&ctx) {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     if drag.dragged() && !b.frozen {
@@ -937,10 +937,19 @@ fn resize_edges(ctx: &egui::Context, rect: Rect, result: &BoxOutput, rolled: boo
         && let Some(direction) = edge_at(rect, pointer)
     {
         ctx.set_cursor_icon(cursor_for(direction));
-        if ctx.input(|i| i.pointer.primary_pressed()) {
+        if ctx.input(|i| i.pointer.primary_pressed()) && primary_held(ctx) {
             ctx.send_viewport_cmd(ViewportCommand::BeginResize(direction));
         }
     }
+}
+
+/// Le bouton principal est-il encore enfoncé ? Le déplacement ou le redimensionnement
+/// par le système (`StartDrag`, `BeginResize`) simule un appui du bouton principal :
+/// demandé sans lui (glisser au bouton droit ou du milieu, bouton relâché entre-temps
+/// d'après egui), il peut laisser winit croire qu'un glisser est en cours, et la
+/// fenêtre ne se déplace plus.
+pub(super) fn primary_held(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.primary_down())
 }
 
 #[cfg(test)]
@@ -951,6 +960,16 @@ mod tests {
     /// Commandes de fenêtre demandées par une boîte quand on appuie en `from` puis
     /// qu'on glisse jusqu'à `to`.
     fn commands_for_drag(frozen: bool, from: Pos2, to: Pos2) -> Vec<ViewportCommand> {
+        commands_for(frozen, from, to, PointerButton::Primary)
+    }
+
+    /// [`commands_for_drag`], en glissant avec `button`.
+    fn commands_for(
+        frozen: bool,
+        from: Pos2,
+        to: Pos2,
+        button: PointerButton,
+    ) -> Vec<ViewportCommand> {
         let ctx = egui::Context::default();
         let mut b = DeskBox::new("A");
         b.frozen = frozen;
@@ -970,7 +989,7 @@ mod tests {
         let mut icons = IconCache::new(ctx.clone());
         let press = |pressed| Event::PointerButton {
             pos: from,
-            button: PointerButton::Primary,
+            button,
             pressed,
             modifiers: Modifiers::NONE,
         };
@@ -1137,6 +1156,21 @@ mod tests {
         assert!(!moves(&commands_for_drag(true, title.0, title.1)));
         let at_edge = commands_for_drag(true, edge.0, edge.1);
         assert!(!resizes(&at_edge) && !moves(&at_edge));
+    }
+
+    /// Glisser avec un autre bouton que le principal : rien n'est demandé au système
+    /// (son déplacement simule le bouton principal ; winit croirait ensuite un glisser
+    /// en cours, et la fenêtre ne bougerait plus).
+    #[test]
+    fn only_the_primary_button_moves_the_window() {
+        let title = (pos2(150.0, 16.0), pos2(220.0, 60.0));
+        for button in [PointerButton::Secondary, PointerButton::Middle] {
+            let commands = commands_for(false, title.0, title.1, button);
+            assert!(
+                !commands.contains(&ViewportCommand::StartDrag),
+                "{button:?} : {commands:?}"
+            );
+        }
     }
 
     #[test]

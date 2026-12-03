@@ -125,16 +125,38 @@ impl DesktopIcons for Named {
     }
 }
 
-/// Chemins des éléments rangés dans une boîte (bureau de l'utilisateur ou bureau
-/// public).
-pub fn boxed_paths(state: &DesktopState) -> Vec<PathBuf> {
-    let dirs = desktop_dirs();
+/// Noms (tels que dans les boîtes) des éléments rangés dans une boîte.
+pub fn boxed_names(state: &DesktopState) -> Vec<String> {
     state
         .boxes
         .iter()
         .flat_map(|b| b.items())
-        .filter_map(|item| item_path(&dirs, &item.0))
+        .map(|item| item.0.clone())
         .collect()
+}
+
+/// Chemins des éléments nommés `names` dans les boîtes (bureau de l'utilisateur ou
+/// bureau public).
+pub fn paths_of(names: &[String]) -> Vec<PathBuf> {
+    let dirs = desktop_dirs();
+    names
+        .iter()
+        .filter_map(|name| item_path(&dirs, name))
+        .collect()
+}
+
+/// Chemins des éléments rangés dans une boîte d'après les fichiers enregistrés, lus
+/// strictement : un fichier illisible un instant (antivirus, synchronisation OneDrive)
+/// lu comme vide rendrait au bureau toutes les icônes rangées.
+fn stored_boxed_paths(store: &Store) -> Result<Vec<PathBuf>> {
+    let settings: Settings = store.try_load()?;
+    // Boîtes désactivées : rien ne les montre, les icônes rangées restent donc sur le
+    // bureau du système (sinon les fichiers seraient invisibles).
+    if settings.effective_desktop_mode() == DesktopMode::Off {
+        return Ok(Vec::new());
+    }
+    let state: DesktopState = store.try_load()?;
+    Ok(paths_of(&boxed_names(&state)))
 }
 
 /// Chemin d'un élément rangé sous le nom `name`.
@@ -151,25 +173,26 @@ fn item_path(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
 /// répond lentement : le bureau rame pendant ce temps).
 const SLOW_SYNC: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Masque les icônes rangées et rend les autres. `None` : pas disponible sur cet OS.
+/// Masque les icônes rangées (d'après les fichiers enregistrés) et rend les autres.
+/// `None` : pas disponible sur cet OS. Réglages ou état du bureau illisibles : erreur,
+/// rien ne bouge.
 pub fn sync(store: &Store, extra: &[PathBuf]) -> Option<Result<SyncReport>> {
-    sync_with(store, extra, true)
-}
-
-/// [`sync`] ; `verbose` : noter les éléments système introuvables.
-fn sync_with(store: &Store, extra: &[PathBuf], verbose: bool) -> Option<Result<SyncReport>> {
-    let icons = Named::current()?;
-    // Boîtes désactivées : rien ne les montre, les icônes rangées restent donc sur le
-    // bureau du système (sinon les fichiers seraient invisibles).
-    let boxes_shown = store.load::<Settings>().effective_desktop_mode() != DesktopMode::Off;
-    let mut boxed = if boxes_shown {
-        boxed_paths(&store.load())
-    } else {
-        Vec::new()
+    // Pas d'icônes à déplacer sur cet OS : ne rien lire.
+    tidy_platform::current().desktop_icon_positions()?;
+    let mut boxed = match stored_boxed_paths(store) {
+        Ok(boxed) => boxed,
+        Err(e) => return Some(Err(e.context("icônes rangées laissées telles quelles"))),
     };
     boxed.extend_from_slice(extra);
+    sync_paths(store, &boxed, true)
+}
+
+/// Masque les icônes de `boxed` (éléments rangés, calculés par l'appelant) et rend les
+/// autres. `verbose` : noter les éléments système introuvables.
+pub fn sync_paths(store: &Store, boxed: &[PathBuf], verbose: bool) -> Option<Result<SyncReport>> {
+    let icons = Named::current()?;
     let started = std::time::Instant::now();
-    let report = icon_stash::sync(store, &icons, &boxed);
+    let report = icon_stash::sync(store, &icons, boxed);
     let took = started.elapsed();
     if took >= SLOW_SYNC {
         log::warn!(
@@ -199,18 +222,17 @@ fn has_system(paths: &[PathBuf]) -> bool {
 
 /// Vérification régulière : l'Explorateur remet parfois à l'écran des icônes masquées
 /// (actualisation du bureau, nouvel élément, changement d'écran). Rien n'est lu chez
-/// l'Explorateur si rien n'est rangé ni masqué.
-pub fn check(store: &Store) -> Option<Result<SyncReport>> {
+/// l'Explorateur si rien n'est rangé ni masqué. `boxed` : comme pour [`sync_paths`].
+pub fn check_paths(store: &Store, boxed: &[PathBuf]) -> Option<Result<SyncReport>> {
     // Pas d'icônes à déplacer sur cet OS : ne rien relire.
     tidy_platform::current().desktop_icon_positions()?;
-    let state = store.load_checked::<DesktopState>().ok()?;
     let nothing_hidden = store
         .try_load::<IconStash>()
         .is_ok_and(|s| s.original.is_empty());
-    if nothing_hidden && boxed_paths(&state).is_empty() {
+    if nothing_hidden && boxed.is_empty() {
         return None;
     }
-    sync_with(store, &[], false)
+    sync_paths(store, boxed, false)
 }
 
 /// Note ce qu'a fait [`check`], seulement s'il a dû remasquer ou rendre des icônes (la
@@ -290,7 +312,8 @@ pub fn rescue_offscreen(store: &Store) -> usize {
 
 /// Éléments sortis d'une boîte en les lâchant sur le bureau, en `at` : leurs icônes
 /// y reviendront (Windows) à la prochaine synchronisation, au lieu de leur place
-/// d'avant le rangement. Noms tels que rangés dans les boîtes.
+/// d'avant le rangement. Noms tels que rangés dans les boîtes. Prend le verrou du
+/// journal et interroge l'Explorateur : jamais sur le fil de l'interface.
 pub fn return_at(store: &Store, names: &[String], at: Point) {
     let Some(icons) = Named::current() else {
         return;

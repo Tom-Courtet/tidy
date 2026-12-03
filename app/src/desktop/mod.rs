@@ -22,12 +22,14 @@
 mod action;
 mod boxwin;
 mod hotkeys;
+mod icon_sync;
 mod items;
 mod menu;
 mod ops;
 mod overlay;
 mod portal;
 mod roll;
+mod stability;
 mod textures;
 mod vault;
 mod widgets;
@@ -62,6 +64,7 @@ use tidy_ui::t;
 use crate::ipc::{self, Request, Response};
 use action::Action;
 use boxwin::{BoxUi, BoxView, NameEdit, PortalView, TITLE_HEIGHT};
+use icon_sync::IconSync;
 use items::{GridGeom, ItemDir, RenameEdit, Section};
 use overlay::{Overlay, PopupKind};
 use portal::{DirWatcher, Portal, PortalRefusal};
@@ -74,6 +77,20 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 const HOTKEY_RAISE: Duration = Duration::from_secs(4);
 /// Au-delà, on cesse d'attendre que la fenêtre prenne le cadre demandé.
 const EXPECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Fenêtre native pas encore trouvée par le système : nouvel essai après ce délai
+/// (jamais à chaque image : sans synchronisation verticale, un cœur à 100 %).
+const PLACE_RETRY: Duration = Duration::from_millis(100);
+
+/// Noms des éléments rangés dont les icônes sont à masquer, d'après l'état en mémoire.
+/// Boîtes désactivées : aucun (rien ne les montre, les icônes restent donc sur le
+/// bureau du système).
+fn boxed_for_icons(state: &DesktopState, settings: &Settings) -> Vec<String> {
+    if settings.effective_desktop_mode() == tidy_core::settings::DesktopMode::Off {
+        Vec::new()
+    } else {
+        crate::icons::boxed_names(state)
+    }
+}
 
 pub fn run(store: Store) -> Result<()> {
     let settings: Settings = store.load();
@@ -311,16 +328,6 @@ impl Channels {
     }
 }
 
-/// Vérification des icônes rangées sans demande : l'Explorateur remet parfois à l'écran
-/// des icônes masquées (actualisation du bureau, nouvel élément, changement d'écran),
-/// et rien d'autre ne le signalerait avant le prochain rangement.
-const ICON_CHECK: Duration = Duration::from_secs(5);
-
-/// Après un déplacement d'icône sur le bureau, vérifications au bout de ces délais
-/// successifs : l'Explorateur peut alors remettre à l'écran les icônes rangées, juste
-/// après le lâcher ou un peu plus tard.
-const ICON_MOVE_CHECKS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1200)];
-
 /// Ouvre `path` sur un fil à part : sous Windows, l'ouverture d'un raccourci vers le
 /// réseau peut attendre plusieurs secondes (contrôle de sécurité, proxy, VPN) ; sur le
 /// fil de l'interface, les boîtes resteraient figées et sourdes aux clics pendant ce
@@ -335,61 +342,6 @@ pub(super) fn open_later(path: PathBuf, on_error: impl FnOnce(String) + Send + '
         });
     if let Err(e) = spawned {
         log::warn!("fil d'ouverture : {e}");
-    }
-}
-
-/// Masque les icônes rangées (Windows) sur un fil à part, une demande à la fois : les
-/// demandes rapprochées n'en font qu'une. Sans demande, vérifie toutes les
-/// [`ICON_CHECK`].
-struct IconSync {
-    tx: Sender<()>,
-}
-
-impl IconSync {
-    fn new(store: Store) -> Self {
-        let (tx, rx) = mpsc::channel::<()>();
-        let spawned = std::thread::Builder::new()
-            .name("tidy-icônes-rangées".into())
-            .spawn(move || {
-                loop {
-                    match rx.recv_timeout(ICON_CHECK) {
-                        Ok(()) => {
-                            // Regrouper les demandes arrivées entre-temps.
-                            std::thread::sleep(Duration::from_millis(150));
-                            while rx.try_recv().is_ok() {}
-                            crate::icons::log_report(crate::icons::sync(&store, &[]), true);
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            crate::icons::log_check(crate::icons::check(&store));
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-            });
-        if let Err(e) = spawned {
-            log::warn!("fil des icônes rangées : {e}");
-        }
-        Self { tx }
-    }
-
-    fn request(&self) {
-        let _ = self.tx.send(());
-    }
-
-    /// Vérifie peu après chaque déplacement d'icône sur le bureau du système.
-    fn watch_moves(&self) {
-        let tx = self.tx.clone();
-        let on_move: tidy_platform::Callback = Box::new(move || {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                for delay in ICON_MOVE_CHECKS {
-                    std::thread::sleep(delay);
-                    let _ = tx.send(());
-                }
-            });
-        });
-        let watching = tidy_platform::current().watch_desktop_icon_move(on_move);
-        log::info!("icônes déplacées sur le bureau : {watching}");
     }
 }
 
@@ -428,6 +380,11 @@ struct BoxWindow {
     grid: Option<GridGeom>,
     /// Pas de redimensionnement transmis au système (`None` : pas encore).
     applied_step: Option<Option<ResizeStep>>,
+    /// `raised` pas encore transmis au système : la fenêtre était introuvable (cachée,
+    /// pas encore créée). Réappliqué dès qu'elle est visible.
+    raise_pending: bool,
+    /// Fenêtre visible au passage précédent.
+    was_visible: bool,
 }
 
 impl BoxWindow {
@@ -497,6 +454,18 @@ struct Desktop {
     widgets: widgets::WidgetHost,
     /// Boîte privée et son coffre (lot F).
     vault: vault::VaultBox,
+    /// État modifié depuis le dernier enregistrement : écrit une fois par passage
+    /// ([`Self::flush_save`]), pas une fois par commande.
+    unsaved: bool,
+    /// Le contenu des boîtes a changé depuis : icônes rangées à resynchroniser après
+    /// l'enregistrement.
+    unsaved_content: bool,
+    /// Icônes hors boîte dont le fichier a disparu, depuis quand (délai de grâce avant
+    /// de les oublier).
+    loose_missing: HashMap<String, Instant>,
+    /// Début de l'image en cours (`logic`), et images lentes notées au journal.
+    frame_start: Option<Instant>,
+    slow: stability::SlowFrames,
 }
 
 impl Desktop {
@@ -521,7 +490,7 @@ impl Desktop {
                 .as_deref()
                 .and_then(|d| DirWatcher::new(d, &ctx))
         };
-        let icon_sync = IconSync::new(store.clone());
+        let icon_sync = IconSync::new(store.clone(), boxed_for_icons(&state, &settings));
         icon_sync.watch_moves();
         let widget_host = widgets::WidgetHost::new(&store);
         let vault_box = vault::VaultBox::new(&store, &ctx);
@@ -551,6 +520,11 @@ impl Desktop {
             icon_sync,
             widgets: widget_host,
             vault: vault_box,
+            unsaved: false,
+            unsaved_content: false,
+            loose_missing: HashMap::new(),
+            frame_start: None,
+            slow: stability::SlowFrames::default(),
         };
         desktop.rescan_desktop();
         desktop.sync_windows();
@@ -602,17 +576,46 @@ impl Desktop {
     }
 
     /// Les fichiers du bureau ont changé : relire, puis oublier les icônes hors boîte
-    /// dont le fichier n'existe plus (aucune commande ne le fait : c'est au bureau).
+    /// dont le fichier n'existe plus depuis un moment (aucune commande ne le fait :
+    /// c'est au bureau).
     fn desktop_files_changed(&mut self) {
-        // L'Explorateur réorganise parfois ses icônes quand un élément arrive ou part :
-        // remasquer aussitôt celles qui seraient revenues à l'écran.
-        self.icon_sync.request();
+        let before = std::mem::take(&mut self.files);
         if !self.rescan_desktop() {
+            // Lecture impossible : garder ce qu'on savait ; la vérification régulière
+            // des icônes suffit.
+            self.files = before;
             return;
         }
-        if ops::prune_loose(&mut self.state, |name| self.files.contains_key(name)) {
+        // L'Explorateur réorganise parfois ses icônes quand un élément arrive ou part :
+        // remasquer bientôt celles qui seraient revenues à l'écran. Une rafale de
+        // modifications (OneDrive) sans élément rangé ni nouveau ne demande rien.
+        let boxed: HashSet<&str> = self
+            .state
+            .boxes
+            .iter()
+            .flat_map(|b| b.items())
+            .map(|i| i.0.as_str())
+            .collect();
+        if stability::files_need_icon_sync(&before, &self.files, &boxed) {
+            self.icon_sync.resync();
+        }
+        let files = &self.files;
+        if ops::prune_loose(
+            &mut self.state,
+            |name| files.contains_key(name),
+            &mut self.loose_missing,
+            Instant::now(),
+            ops::LOOSE_GRACE,
+        ) {
             self.save(false);
         }
+    }
+
+    /// Demande une synchronisation des icônes rangées, d'après l'état en mémoire (le fil
+    /// des icônes ne relit pas `desktop.json`).
+    fn request_icon_sync(&self) {
+        self.icon_sync
+            .request(boxed_for_icons(&self.state, &self.settings));
     }
 
     /// Une fenêtre par boîte : crée celles qui manquent, oublie celles des boîtes
@@ -656,6 +659,8 @@ impl Desktop {
                     sections_key: (u64::MAX, u64::MAX),
                     grid: None,
                     applied_step: None,
+                    raise_pending: false,
+                    was_visible: false,
                 }
             });
             if let BoxKind::Portal { path } = &b.kind {
@@ -676,18 +681,32 @@ impl Desktop {
         self.generation += 1;
     }
 
-    /// Enregistre l'état. `content` : le contenu des boîtes a changé (icônes rangées à
-    /// masquer ou à rendre).
+    /// Note l'état à enregistrer. `content` : le contenu des boîtes a changé (icônes
+    /// rangées à masquer ou à rendre). L'écriture (avec synchronisation sur le disque)
+    /// se fait une fois en fin de passage ([`Self::flush_save`]) : une rafale de
+    /// commandes n'écrit qu'une fois.
     fn save(&mut self, content: bool) {
         self.generation += 1;
         for tab in self.state.boxes.iter_mut().flat_map(|b| b.tabs.iter_mut()) {
             tab.prune_cells();
         }
+        self.unsaved = true;
+        self.unsaved_content |= content;
+    }
+
+    /// Écrit l'état s'il a changé, puis, si le contenu des boîtes a changé, demande la
+    /// synchronisation des icônes rangées (toujours après l'enregistrement : l'agent
+    /// relit le fichier).
+    fn flush_save(&mut self) {
+        if !self.unsaved {
+            return;
+        }
+        self.unsaved = false;
         if let Err(e) = self.store.save(&self.state) {
             log::error!("disposition non enregistrée : {e:#}");
         }
-        if content {
-            self.icon_sync.request();
+        if std::mem::take(&mut self.unsaved_content) {
+            self.request_icon_sync();
         }
     }
 
@@ -782,6 +801,7 @@ impl Desktop {
     fn handle_events(&mut self) -> bool {
         let mut changed = false;
         while let Ok(event) = self.events.try_recv() {
+            self.slow.worked_on(&event);
             match event {
                 Event::DesktopVisibility { hidden } => self.hidden = hidden,
                 Event::CreateBox { at } => {
@@ -789,12 +809,21 @@ impl Desktop {
                     self.create_box(at);
                 }
                 Event::SettingsChanged => {
+                    let mode = self.settings.effective_desktop_mode();
                     // Lecture impossible : réglages en cours gardés.
                     self.store.reload(&mut self.settings);
                     crate::lang::apply(self.settings.language);
                     self.widgets.settings_changed(&self.settings);
+                    // Boîtes désactivées ou réactivées : icônes rangées à rendre ou à
+                    // masquer.
+                    if self.settings.effective_desktop_mode() != mode {
+                        self.request_icon_sync();
+                    }
                 }
                 Event::DesktopChanged => {
+                    // Ce qui attend d'être écrit d'abord : la relecture le reprendrait
+                    // sinon tel qu'avant.
+                    self.flush_save();
                     // Lecture impossible (fichier verrouillé un instant) : garder l'état
                     // en mémoire, sinon le bureau, seul écrivain, enregistrerait un
                     // bureau vide.
@@ -803,7 +832,7 @@ impl Desktop {
                         Err(e) => log::warn!("{e:#} : état en mémoire gardé"),
                     }
                     self.sync_windows();
-                    self.icon_sync.request();
+                    self.request_icon_sync();
                 }
                 Event::Desktop { command } => {
                     // Seul écrivain de `desktop.json` (voir `DesktopCommand`).
@@ -948,7 +977,7 @@ impl Desktop {
         self.screens = screens;
         self.place_windows(false);
         // L'Explorateur replace ses icônes à l'écran après un changement d'écrans.
-        self.icon_sync.request();
+        self.icon_sync.resync();
     }
 
     /// Replace les fenêtres des boîtes d'après leurs positions enregistrées. `always` :
@@ -988,9 +1017,16 @@ impl Desktop {
             return;
         }
         win.raised = raised;
-        // Sans effet si la plateforme ne sait pas le faire : la boîte reste au niveau
-        // du bureau.
-        tidy_platform::current().raise_desktop_surface(&win.title, raised);
+        // Le système ne trouve que les fenêtres visibles : une boîte cachée (montrée
+        // par son raccourci au passage suivant) ou pas encore posée reçoit l'état dès
+        // qu'elle est visible (voir `ui`). Sans effet si la plateforme ne sait pas le
+        // faire : la boîte reste au niveau du bureau.
+        if win.placed && win.was_visible {
+            tidy_platform::current().raise_desktop_surface(&win.title, raised);
+            win.raise_pending = false;
+        } else {
+            win.raise_pending = true;
+        }
         self.ctx
             .send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
         self.ctx.request_repaint();
@@ -1252,6 +1288,8 @@ impl Desktop {
 
     /// Applique une demande de l'utilisateur.
     fn apply(&mut self, action: Action) {
+        // Nom de la variante seulement (ni noms de fichiers ni secrets).
+        self.slow.worked_on(&action);
         // Boîte privée : ses actions passent par le coffre (lot F).
         let Some(action) = self.vault_intercept(action) else {
             return;
@@ -1802,8 +1840,9 @@ impl Desktop {
         }
         log::info!("{} élément(s) rendu(s) au bureau", names.len());
         // Avant l'enregistrement : la synchronisation qu'il lance rend les icônes à
-        // ces places.
-        crate::icons::return_at(&self.store, names, at);
+        // ces places. Sur le fil des icônes (verrou du journal, Explorateur), qui le
+        // traite avant la synchronisation demandée ensuite.
+        self.icon_sync.return_at(names.to_vec(), at);
         ops::remove_from_box(&mut self.state, names);
         self.save(true);
         self.generation += 1;
@@ -2041,6 +2080,8 @@ impl eframe::App for Desktop {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let start = Instant::now();
+        self.frame_start = Some(start);
         frame_stats(ctx);
         if self.handle_events() {
             // Les nouvelles fenêtres n'existent qu'après un passage dans `ui`, même si
@@ -2048,6 +2089,10 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
+        // Une seule écriture pour tous les événements de ce passage.
+        self.flush_save();
+        // `logic` tourne aussi sans `ui` (fenêtres cachées) : le noter à part.
+        self.slow.note("traitement des événements", start.elapsed());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2139,20 +2184,39 @@ impl eframe::App for Desktop {
                 ctx.request_repaint_after(roll::AUTO_ROLL_DELAY);
             }
             win.hovered = res.hovered;
-            if !win.placed {
+            // Le système ne trouve que les fenêtres visibles : une boîte cachée ne se pose
+            // qu'une fois montrée (sinon, une demande d'image à chaque image, et un cœur
+            // à 100 %). Fenêtre pas encore trouvée : nouvel essai un peu plus tard.
+            if !win.placed && visible {
                 let shown = win.shown(&self.screens);
                 win.placed = tidy_platform::current().make_desktop_surface_titled(
                     &win.title,
                     shown,
                     SurfaceLevel::DesktopIcons,
                 );
-                if win.placed && win.raised {
-                    tidy_platform::current().raise_desktop_surface(&win.title, true);
+                if win.placed {
+                    // Posée tout en bas : l'accès rapide en cours est à réappliquer.
+                    win.raise_pending |= win.raised;
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(PLACE_RETRY);
                 }
-                ctx.request_repaint();
             }
-            // Seulement une fois la fenêtre créée et posée (sinon, inutile de la chercher).
+            // Passée devant (ou remise en bas) pendant qu'elle était introuvable : dès
+            // qu'elle est visible depuis un passage.
+            if win.raise_pending && win.placed && visible {
+                if win.was_visible {
+                    tidy_platform::current().raise_desktop_surface(&win.title, win.raised);
+                    win.raise_pending = false;
+                } else {
+                    ctx.request_repaint_after(PLACE_RETRY);
+                }
+            }
+            win.was_visible = visible;
+            // Seulement une fois la fenêtre créée, posée et visible (sinon, inutile de la
+            // chercher).
             if win.placed
+                && visible
                 && win.applied_step != Some(step)
                 && tidy_platform::current().set_resize_step(&win.title, step)
             {
@@ -2232,10 +2296,14 @@ impl eframe::App for Desktop {
             .all(|b| self.windows.get(&b.id).is_none_or(|w| w.placed));
         if !self.ready_sent && !self.hidden && placed {
             self.ready_sent = true;
-            let store = self.store.clone();
-            std::thread::spawn(move || {
-                let _ = ipc::request(&store, &Request::DesktopReady);
-            });
+            // Réessayé jusqu'à ce que l'agent le reçoive : sans lui, l'agent garde les
+            // commandes reçues pendant le démarrage du bureau.
+            stability::send_ready(self.store.clone());
+        }
+
+        self.flush_save();
+        if let Some(start) = self.frame_start.take() {
+            self.slow.note("image", start.elapsed());
         }
     }
 }
@@ -2313,6 +2381,8 @@ mod tests {
             sections_key: (0, 0),
             grid: None,
             applied_step: None,
+            raise_pending: false,
+            was_visible: false,
         };
         assert_eq!(
             win.shown(&[]),

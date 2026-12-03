@@ -424,9 +424,17 @@ impl WidgetHost {
                 SurfaceLevel::DesktopIcons,
             );
             win.raised = false;
-            ctx.request_repaint();
+            if win.placed {
+                ctx.request_repaint();
+            } else {
+                // Pas encore trouvée : nouvel essai un peu plus tard, jamais à chaque
+                // image (un cœur à 100 % sans synchronisation verticale).
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
         }
-        if win.placed && win.pinned != win.raised {
+        // Seulement visible : le système ne trouve pas une fenêtre cachée, et l'état
+        // serait noté comme appliqué sans l'être.
+        if win.placed && visible && win.pinned != win.raised {
             platform.raise_desktop_surface(&win.title, win.pinned);
             win.raised = win.pinned;
         }
@@ -817,7 +825,7 @@ fn draw_frame(
     // Fond : glisser pour déplacer, clic droit pour les réglages. Ajouté en premier :
     // le contenu passe devant.
     let background = ui.interact(rect, ui.scope_id().with("fond"), Sense::click_and_drag());
-    if background.drag_started() && !look.frozen {
+    if background.drag_started() && !look.frozen && super::boxwin::primary_held(&ctx) {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
     if background.secondary_clicked() {
@@ -921,7 +929,7 @@ fn draw_frame(
             && corner.contains(p)
         {
             ctx.set_cursor_icon(CursorIcon::ResizeNwSe);
-            if ctx.input(|i| i.pointer.primary_pressed()) {
+            if ctx.input(|i| i.pointer.primary_pressed()) && super::boxwin::primary_held(&ctx) {
                 ctx.send_viewport_cmd(ViewportCommand::BeginResize(ResizeDirection::SouthEast));
             }
         }

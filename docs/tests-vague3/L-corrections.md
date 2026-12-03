@@ -163,3 +163,20 @@ Clics bloqués partout, gels : les boîtes n'ont plus de propriétaire `Progman`
 - [ ] Fichier sans appli associée (extension inventée, ex. `essai.zzz`) dans une boîte : double-clic → Windows propose « Ouvrir avec ».
 - [ ] Laisser Tidy tourner une journée (ouvrir, fermer, renommer beaucoup) : pas de ralentissement progressif.
 - [ ] Si un problème de Win+D apparaît : relancer avec `$env:TIDY_WIN_DESKTOP = "owner"` (ancien réglage) pour comparer, et dire lequel marche ; joindre les journaux.
+
+## Stabilité du bureau
+
+Gestionnaire des tâches > Détails, colonne Processeur : le processus `tidy.exe --desktop` doit rester près de 0 % au repos.
+
+- [ ] Au repos (rien ne bouge), 7 boîtes et 2 widgets : `tidy.exe --desktop` à 0-1 % du processeur, pas un cœur entier.
+- [ ] Cacher une boîte (menu ☰ > Masquer), redémarrer Tidy : toujours près de 0 % ; son raccourci la montre bien devant les applis quelques secondes, puis elle redisparaît.
+- [ ] Boîte visible, son raccourci : elle passe devant les applis, puis revient au niveau du bureau. Même chose après l'avoir masquée puis remontrée.
+- [ ] OneDrive en pleine synchronisation du Bureau (ou copier/supprimer 50 fichiers d'un coup sur le bureau) : les boîtes restent fluides ; journal : au plus une ligne « icônes rangées : … » par seconde, et pas de « bureau lent (…) » qui se répète.
+- [ ] Pendant cette rafale : aucune icône rangée ne revient sur le bureau (elle peut clignoter une seconde au plus).
+- [ ] Glisser un élément d'une boîte sur le bureau : il y apparaît à l'endroit du lâcher, sans figer les boîtes.
+- [ ] Déplacer une icône sur le bureau de Windows : les icônes rangées restent cachées (vérifiées 0,3 s puis 1,2 s après), sans à-coups.
+- [ ] Fichier hors boîte supprimé puis remis par OneDrive en moins de 2 minutes : son icône garde sa place sur le bureau.
+- [ ] Ranger dix éléments d'un coup par les règles (« Appliquer les règles ») : une seule écriture de `desktop.json` (date de modification), boîtes fluides.
+- [ ] Glisser rapidement la barre de titre d'une boîte ou d'un widget, en relâchant très vite, plusieurs fois de suite : la fenêtre se déplace toujours ensuite. Glisser la barre au clic droit : rien ne bouge, et la boîte se déplace ensuite normalement au clic gauche.
+- [ ] Agent occupé au démarrage (lancer Tidy juste après l'ouverture de session) : les commandes envoyées pendant le démarrage du bureau sont appliquées ; journal : pas de « l'agent n'a pas reçu « bureau prêt » ».
+- [ ] Si ça rame encore : joindre les lignes « bureau lent (…) : … ms (dernière action traitée : …) » et « journal des icônes occupé » du journal du bureau.
