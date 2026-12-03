@@ -942,6 +942,9 @@ impl Desktop {
         if screens.is_empty() {
             return;
         }
+        if screens.len() != self.screens.len() {
+            apply_layout_for_screens(&self.store, screens.len());
+        }
         self.screens = screens;
         self.place_windows(false);
         // L'Explorateur replace ses icônes à l'écran après un changement d'écrans.
@@ -1957,6 +1960,33 @@ fn default_rect(screens: &[Screen], i: usize) -> Rect {
         h,
     )
     .clamped_to(&v)
+}
+
+/// Le nombre d'écrans a changé : l'agent applique la disposition nommée liée à ce
+/// nombre, s'il y en a une. Après un court délai, et seulement si le nombre n'a pas
+/// encore changé (écrans qui s'allument un à un).
+fn apply_layout_for_screens(store: &Store, count: usize) {
+    const SETTLE: Duration = Duration::from_secs(2);
+    let store = store.clone();
+    let spawned = std::thread::Builder::new()
+        .name("tidy-écrans".into())
+        .spawn(move || {
+            std::thread::sleep(SETTLE);
+            if tidy_platform::current().screens().len() != count {
+                return;
+            }
+            let request = Request::Module {
+                module: "layouts".into(),
+                action: "apply_for_screens".into(),
+                data: serde_json::json!({ "screens": count }),
+            };
+            if let Err(e) = ipc::request(&store, &request) {
+                log::warn!("disposition selon les écrans : agent injoignable ({e:#})");
+            }
+        });
+    if let Err(e) = spawned {
+        log::warn!("disposition selon les écrans : {e}");
+    }
 }
 
 /// `frozen` : boîte gelée, que le système ne doit pas laisser redimensionner.

@@ -19,7 +19,9 @@
 //! `list`, `take {name}`, `restore {id}`, `restore_previous`, `rename {id, name}`,
 //! `delete {id}`, `prune`, `save_layout {name}`, `update_layout {id}`,
 //! `apply_layout {id}`, `rename_layout {id, name}`, `delete_layout {id}`,
-//! `set_layout_hotkey {id, hotkey}`. Après un changement, l'agent publie
+//! `set_layout_hotkey {id, hotkey}`, `set_layout_screens {id, screens}`,
+//! `apply_for_screens {screens}` (le bureau, quand le nombre d'écrans change). Après
+//! un changement, l'agent publie
 //! `Event::Module { module: "layouts", action: "changed" }`.
 
 use std::sync::{Mutex, OnceLock};
@@ -321,6 +323,30 @@ fn run(store: &Store, bus: &EventBus, action: &str, data: &Value) -> Result<Resp
         "delete_layout" => {
             layouts.delete_layout(id_of(data)?).map_err(failed)?;
             true
+        }
+        "set_layout_screens" => {
+            let screens = data
+                .get("screens")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            layouts
+                .set_layout_screens(id_of(data)?, screens)
+                .map_err(failed)?;
+            false
+        }
+        "apply_for_screens" => {
+            let count = data
+                .get("screens")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let Some(layout) = layouts.index().for_screens(count).cloned() else {
+                return Ok(Response::Ok);
+            };
+            let state = load_state(store, layout.id).map_err(failed)?;
+            restore(store, bus, &layouts, &state, keep)?;
+            log::info!("{count} écrans : disposition « {} » appliquée", layout.name);
+            false
         }
         "set_layout_hotkey" => {
             let hotkey = data

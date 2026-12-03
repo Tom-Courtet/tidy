@@ -293,6 +293,36 @@ fn layout_row(m: &mut Manager, ui: &mut egui::Ui, page: &mut PageState, layout: 
     });
     ui.add_space(4.0);
     hotkey_row(m, ui, page, layout);
+    screens_row(m, ui, page, layout);
+}
+
+/// Nombre d'écrans auquel la disposition s'applique d'elle-même.
+fn screens_row(m: &mut Manager, ui: &mut egui::Ui, page: &mut PageState, layout: &NamedLayout) {
+    let now = tidy_platform::current().screens().len();
+    let mut value = layout.screens;
+    let mut changed = false;
+    widgets::setting_row(
+        ui,
+        icons::MONITOR,
+        t!("layouts.screens"),
+        Some(&t!("layouts.screens_hint", count = now)),
+        |ui| {
+            // De droite à gauche : on ajoute les choix à l'envers.
+            for n in (1..=4).rev() {
+                changed |= widgets::choice_value(ui, &mut value, Some(n), n.to_string()).changed();
+            }
+            changed |=
+                widgets::choice_value(ui, &mut value, None, t!("layouts.screens_never")).changed();
+        },
+    );
+    if changed && value != layout.screens {
+        ask(
+            m,
+            page,
+            "set_layout_screens",
+            json!({ "id": layout.id, "screens": value }),
+        );
+    }
 }
 
 /// Raccourci d'une disposition, refusé s'il sert déjà ailleurs dans Tidy.

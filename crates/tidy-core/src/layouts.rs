@@ -105,6 +105,10 @@ pub struct NamedLayout {
     pub hash: u64,
     #[serde(default)]
     pub boxes: usize,
+    /// Appliquée d'elle-même quand ce nombre d'écrans est branché (une disposition au
+    /// plus par nombre).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screens: Option<u32>,
 }
 
 /// Index des instantanés et des dispositions nommées (`snapshots/index.json`).
@@ -150,6 +154,11 @@ impl LayoutIndex {
     /// la disposition précédente »).
     pub fn previous(&self, current: u64) -> Option<&SnapshotMeta> {
         self.snapshots.iter().rev().find(|s| s.hash != current)
+    }
+
+    /// Disposition à appliquer quand `count` écrans sont branchés.
+    pub fn for_screens(&self, count: u32) -> Option<&NamedLayout> {
+        self.layouts.iter().find(|l| l.screens == Some(count))
     }
 
     /// Raccourcis des dispositions nommées.
@@ -530,6 +539,7 @@ impl Layouts {
             updated: now,
             hash: fingerprint(state),
             boxes: state.boxes.len(),
+            screens: None,
         };
         save_state(&self.store, layout.id, state)?;
         let id = layout.id;
@@ -577,6 +587,23 @@ impl Layouts {
                 l.hotkey = hotkey.clone();
             } else if hotkey.is_some() && l.hotkey == hotkey {
                 l.hotkey = None;
+            }
+        }
+        self.save_index(&index)
+    }
+
+    /// Lie une disposition à un nombre d'écrans (`None` : à aucun). Une autre
+    /// disposition liée au même nombre ne l'est plus.
+    pub fn set_layout_screens(&self, id: Uuid, screens: Option<u32>) -> Result<()> {
+        let mut index = self.index();
+        if !index.layouts.iter().any(|l| l.id == id) {
+            bail!("disposition introuvable");
+        }
+        for l in &mut index.layouts {
+            if l.id == id {
+                l.screens = screens;
+            } else if screens.is_some() && l.screens == screens {
+                l.screens = None;
             }
         }
         self.save_index(&index)
@@ -839,6 +866,30 @@ mod tests {
         layouts.delete_layout(w).unwrap();
         assert!(!state_path(layouts.store(), w).exists());
         assert_eq!(layouts.index().layouts.len(), 1);
+    }
+
+    #[test]
+    fn one_layout_per_screen_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let layouts = Layouts::new(Store::open(dir.path()).unwrap());
+        let two = layouts
+            .save_layout("Portable", &state_with(&["A"]), at(0))
+            .unwrap();
+        let three = layouts
+            .save_layout("Bureau", &state_with(&["A", "B"]), at(1))
+            .unwrap();
+        layouts.set_layout_screens(two, Some(2)).unwrap();
+        layouts.set_layout_screens(three, Some(3)).unwrap();
+        let index = layouts.index();
+        assert_eq!(index.for_screens(2).map(|l| l.id), Some(two));
+        assert_eq!(index.for_screens(3).map(|l| l.id), Some(three));
+        assert!(index.for_screens(1).is_none());
+        // Le même nombre pour une autre : la première ne l'a plus.
+        layouts.set_layout_screens(three, Some(2)).unwrap();
+        let index = layouts.index();
+        assert_eq!(index.for_screens(2).map(|l| l.id), Some(three));
+        assert_eq!(index.layout(two).unwrap().screens, None);
+        assert!(index.for_screens(3).is_none());
     }
 
     #[test]
