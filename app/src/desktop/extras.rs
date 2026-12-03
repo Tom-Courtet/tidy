@@ -1,7 +1,6 @@
 //! Lot M : ce qui manquait aux boîtes par rapport à l'original (menu ☰ d'iTop) :
 //! recherche dans la barre de titre, gel, exclusions du masquage et de l'accès
-//! rapides, « Actualiser les icônes », sous-menu « Règles », « Réglages… », fond
-//! « verre dépoli ».
+//! rapides, « Actualiser les icônes », sous-menu « Règles », « Réglages… ».
 //!
 //! Toutes les options de boîte sont des champs de [`DeskBox`], enregistrés dans
 //! `desktop.json` par le bureau (seul écrivain) : elles survivent au redémarrage. La
@@ -9,53 +8,12 @@
 
 use tidy_core::Settings;
 use tidy_core::category::Category;
-use tidy_core::model::{Appearance, BoxId};
+use tidy_core::model::BoxId;
 use tidy_ui::t;
 
 use super::action::Action;
-use super::{BoxWindow, Desktop, open_manager, targets};
+use super::{Desktop, open_manager, targets};
 use crate::ipc::{self, Request};
-
-/// Fond « verre dépoli » d'une fenêtre de boîte.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct GlassState {
-    /// Dernière demande faite au système : (verre voulu, rayon des coins).
-    applied: Option<(bool, u8)>,
-    /// Le système a accepté : le fond est dessiné plus transparent.
-    pub active: bool,
-}
-
-/// Demande au système le fond « verre dépoli » quand l'apparence le veut (ou le
-/// retire), une fois la fenêtre posée et visible. Si l'OS refuse, la boîte garde son
-/// fond ordinaire.
-pub fn sync_glass(win: &mut BoxWindow, look: &Appearance, visible: bool) {
-    if !win.placed || !visible {
-        return;
-    }
-    let want = (
-        look.glass,
-        look.corner_radius.clamp(0.0, 40.0).round() as u8,
-    );
-    if win.glass.applied == Some(want) {
-        return;
-    }
-    // Rien à retirer si le verre n'a jamais été posé.
-    let active = if want.0 || win.glass.applied.is_some_and(|(on, _)| on) {
-        tidy_platform::current().set_window_glass(&win.title, want.0, f32::from(want.1))
-    } else {
-        false
-    };
-    if want.0 && !active {
-        log::info!(
-            "verre dépoli refusé pour « {} » : fond ordinaire",
-            win.title
-        );
-    }
-    win.glass = GlassState {
-        applied: Some(want),
-        active: want.0 && active,
-    };
-}
 
 /// Argument de `--manager` pour la page Boîtes, cette boîte dépliée.
 pub fn boxes_page_arg(b: BoxId) -> String {
@@ -159,9 +117,9 @@ mod tests {
         b.frozen = true;
         b.exclude_from_quick_hide = true;
         b.exclude_from_quick_access = true;
-        b.appearance = Some(Appearance {
-            glass: true,
-            ..Appearance::default()
+        b.appearance = Some(tidy_core::model::Appearance {
+            title_opacity: Some(0.5),
+            ..Default::default()
         });
         let json = serde_json::to_string(&b).unwrap();
         let back: DeskBox = serde_json::from_str(&json).unwrap();

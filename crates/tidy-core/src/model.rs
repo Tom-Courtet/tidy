@@ -183,10 +183,11 @@ pub struct Appearance {
     pub opacity: f32,
     /// Opacité quand la souris est ailleurs.
     pub opacity_away: f32,
+    /// Opacité de la barre de titre ; `None` : celle du fond. Elle baisse comme le
+    /// fond quand la souris est ailleurs.
+    pub title_opacity: Option<f32>,
     pub corner_radius: f32,
     pub border: bool,
-    /// Fond « verre dépoli » (flou de ce qui est derrière).
-    pub glass: bool,
     pub title_visibility: TitleVisibility,
     pub label_shadow: bool,
     /// Taille des icônes, en points.
@@ -203,9 +204,9 @@ impl Default for Appearance {
             title_size: 13.0,
             opacity: 0.85,
             opacity_away: 0.85,
+            title_opacity: None,
             corner_radius: 16.0,
             border: true,
-            glass: false,
             title_visibility: TitleVisibility::Always,
             label_shadow: true,
             icon_size: 48.0,

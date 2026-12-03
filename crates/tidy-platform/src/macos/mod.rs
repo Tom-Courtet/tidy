@@ -2,7 +2,6 @@
 
 mod desktop_drag;
 mod files;
-mod glass;
 mod login;
 mod notify;
 pub mod reopen;
@@ -132,10 +131,6 @@ impl DesktopPlatform for MacPlatform {
 
     fn watch_desktop_drag(&self, on_rect: RectCallback) -> bool {
         desktop_drag::watch_drag(on_rect)
-    }
-
-    fn set_window_glass(&self, title: &str, enabled: bool, corner_radius: f32) -> bool {
-        glass::set_glass(title, enabled, corner_radius)
     }
 
     // --- Lot H ---

@@ -262,8 +262,8 @@ title_on_hover = "Au survol"
 title_never = "Jamais"
 corners = "Coins arrondis"
 icon_size = "Taille des icônes"
-glass = "Effet verre"
-glass_hint = "Fond flouté, comme du verre dépoli."
+title_opacity = "Opacité de la barre de titre"
+title_opacity_hint = "Par défaut, celle du fond."
 border = "Bordure"
 
 [organization_page]

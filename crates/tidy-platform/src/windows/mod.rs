@@ -7,7 +7,6 @@
 //! - [`shell`] : icônes des fichiers, menu contextuel et glisser-déposer du Shell ;
 //! - [`watch`] : changements d'écrans ;
 //! - [`registry`] : menu contextuel du bureau, démarrage avec la session ;
-//! - [`glass`] : fond « verre dépoli » des boîtes (lot M).
 //! - [`notify`] : notifications (toasts), lot H.
 //! - [`session`] : verrouillage de la session, veille, inactivité (lot F).
 //! - [`wallpaper`] : fonds d'écran (lot J).
@@ -15,7 +14,6 @@
 //! - [`sizing`] : redimensionnement des boîtes par colonnes et lignes entières.
 
 mod desktop;
-mod glass;
 mod icons;
 pub(crate) mod install;
 mod notify;
@@ -233,10 +231,6 @@ impl DesktopPlatform for WindowsPlatform {
     }
 
     // --- Lot M ---
-
-    fn set_window_glass(&self, title: &str, enabled: bool, corner_radius: f32) -> bool {
-        glass::set_glass(title, enabled, corner_radius)
-    }
 
     // --- Lot H ---
 

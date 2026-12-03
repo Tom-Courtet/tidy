@@ -31,7 +31,7 @@ mod roll;
 mod textures;
 mod vault;
 mod widgets;
-// Lot M : recherche dans le titre, gel, règles, verre dépoli.
+// Lot M : recherche dans le titre, gel, règles.
 mod extras;
 mod search;
 mod targets;
@@ -426,8 +426,6 @@ struct BoxWindow {
     sections_key: (u64, u64),
     /// Grille libre affichée, en coordonnées globales (case visée par un dépôt).
     grid: Option<GridGeom>,
-    /// Fond « verre dépoli » demandé au système (lot M).
-    glass: extras::GlassState,
     /// Pas de redimensionnement transmis au système (`None` : pas encore).
     applied_step: Option<Option<ResizeStep>>,
 }
@@ -657,7 +655,6 @@ impl Desktop {
                     sections: Vec::new(),
                     sections_key: (u64::MAX, u64::MAX),
                     grid: None,
-                    glass: extras::GlassState::default(),
                     applied_step: None,
                 }
             });
@@ -2065,7 +2062,6 @@ impl eframe::App for Desktop {
                 drop_target: drop_target == Some(id)
                     && self.drag.as_ref().is_some_and(|d| d.from != id),
                 single_click,
-                glass: win.glass.active,
                 custom_body: false,
             };
             let icons = &mut self.icons;
@@ -2122,11 +2118,6 @@ impl eframe::App for Desktop {
                 if win.placed && win.raised {
                     tidy_platform::current().raise_desktop_surface(&win.title, true);
                 }
-                ctx.request_repaint();
-            }
-            let glass_before = win.glass.active;
-            extras::sync_glass(win, &look, visible);
-            if win.glass.active != glass_before {
                 ctx.request_repaint();
             }
             // Seulement une fois la fenêtre créée et posée (sinon, inutile de la chercher).
@@ -2290,7 +2281,6 @@ mod tests {
             sections: Vec::new(),
             sections_key: (0, 0),
             grid: None,
-            glass: extras::GlassState::default(),
             applied_step: None,
         };
         assert_eq!(

@@ -658,7 +658,6 @@ impl VaultBox {
             drop_target: v.drop_target,
             single_click: v.single_click,
             custom_body: locked,
-            glass: v.glass,
         };
         let res = boxwin::draw(ui, &view, st, icons, out);
         if let Some(body) = res.body {

@@ -260,8 +260,8 @@ title_on_hover = "On hover"
 title_never = "Never"
 corners = "Rounded corners"
 icon_size = "Icon size"
-glass = "Glass effect"
-glass_hint = "Blurred background, like frosted glass."
+title_opacity = "Title bar opacity"
+title_opacity_hint = "Same as the background by default."
 border = "Border"
 
 [organization_page]

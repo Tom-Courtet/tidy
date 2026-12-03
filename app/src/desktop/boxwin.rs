@@ -37,9 +37,17 @@ const COLUMN_SLACK: f32 = 2.0;
 pub const MIN_SIZE: [f32; 2] = [160.0, 90.0];
 /// Durée d'un message dans une boîte.
 const NOTICE: Duration = Duration::from_secs(5);
-/// Fond « verre dépoli » actif : opacité du fond multipliée par ce facteur, pour
-/// laisser voir le flou du système.
-const GLASS_ALPHA: f32 = 0.45;
+
+/// Opacité de la barre de titre quand celle du fond vaut `opacity` (animée entre
+/// « souris dessus » et « souris ailleurs ») : la sienne si elle est réglée, réduite
+/// dans la même proportion que le fond ; sinon celle du fond.
+pub fn title_opacity(look: &Appearance, opacity: f32) -> f32 {
+    match look.title_opacity {
+        Some(t) if look.opacity > 0.0 => (t * opacity / look.opacity).clamp(0.0, 1.0),
+        Some(t) => t.clamp(0.0, 1.0),
+        None => opacity,
+    }
+}
 
 /// Couleur d'apparence, opacité multipliée par `alpha`.
 pub fn color(c: Rgba, alpha: f32) -> Color32 {
@@ -105,8 +113,6 @@ pub struct BoxView<'a> {
     /// Cible d'un glisser interne en cours.
     pub drop_target: bool,
     pub single_click: bool,
-    /// Fond « verre dépoli » du système actif derrière la fenêtre.
-    pub glass: bool,
     /// Le contenu est dessiné par l'appelant (boîte privée verrouillée, lot F) : ni
     /// éléments ni texte « vide ».
     pub custom_body: bool,
@@ -200,31 +206,9 @@ pub fn draw(
         },
         0.18,
     );
-    // Verre : le fond est plus transparent pour laisser voir le flou.
-    let opacity = if v.glass {
-        opacity * GLASS_ALPHA
-    } else {
-        opacity
-    };
+    let title_opacity = title_opacity(look, opacity);
     let r = look.corner_radius.clamp(0.0, 40.0) as u8;
     let radius = CornerRadius::same(r);
-    painter.rect_filled(rect, radius, color(look.background, opacity));
-    let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-    if v.drop_target || hovering_files {
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(2.0, theme::ACCENT_2),
-            StrokeKind::Inside,
-        );
-    } else if look.border {
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, theme::BORDER),
-            StrokeKind::Inside,
-        );
-    }
 
     // Recherche : fermée si l'option a été retirée, si la boîte est enroulée ou s'il
     // n'y a pas de barre de titre pour l'afficher ; Ctrl+F (⌘F) l'ouvre.
@@ -247,8 +231,49 @@ pub fn draw(
         }
         TitleVisibility::Never => v.rolled,
     };
+    // Fond : sous la barre de titre seulement quand elle est affichée, pour que leurs
+    // opacités restent indépendantes.
+    let titled = title_h > 0.0 && show_title;
+    if !titled {
+        painter.rect_filled(rect, radius, color(look.background, opacity));
+    } else if !v.rolled {
+        let below = Rect::from_min_max(pos2(rect.left(), title_rect.bottom()), rect.max);
+        let shape = CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: r,
+            se: r,
+        };
+        painter.rect_filled(below, shape, color(look.background, opacity));
+    }
     if title_h > 0.0 {
-        title_bar(ui, v, st, title_rect, show_title, opacity, &mut result, out);
+        title_bar(
+            ui,
+            v,
+            st,
+            title_rect,
+            show_title,
+            title_opacity,
+            &mut result,
+            out,
+        );
+    }
+    // Bordure par-dessus le fond et le titre.
+    let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    if v.drop_target || hovering_files {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(2.0, theme::ACCENT_2),
+            StrokeKind::Inside,
+        );
+    } else if look.border {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, theme::BORDER),
+            StrokeKind::Inside,
+        );
     }
     if v.rolled {
         return result;
@@ -396,11 +421,10 @@ fn title_bar(
     let look = v.look;
     let painter = ui.painter().clone();
     let r = look.corner_radius.clamp(0.0, 40.0) as u8;
-    let inner = r.saturating_sub(1);
-    let bottom = if v.rolled { inner } else { 0 };
+    let bottom = if v.rolled { r } else { 0 };
     let shape = CornerRadius {
-        nw: inner,
-        ne: inner,
+        nw: r,
+        ne: r,
         sw: bottom,
         se: bottom,
     };
@@ -412,13 +436,9 @@ fn title_bar(
         Sense::click_and_drag(),
     );
     if show {
-        painter.rect_filled(
-            bar.shrink(1.0),
-            shape,
-            color(look.title_background, opacity),
-        );
+        painter.rect_filled(bar, shape, color(look.title_background, opacity));
         if drag.hovered() || drag.dragged() {
-            painter.rect_filled(bar.shrink(1.0), shape, theme::TEXT.gamma_multiply(0.04));
+            painter.rect_filled(bar, shape, theme::TEXT.gamma_multiply(0.04));
         }
         if !v.rolled {
             painter.line_segment(
@@ -942,7 +962,6 @@ mod tests {
             rolled: false,
             drop_target: false,
             single_click: false,
-            glass: false,
         };
         let mut st = BoxUi::default();
         let mut icons = IconCache::new(ctx.clone());
@@ -1013,7 +1032,6 @@ mod tests {
             rolled: false,
             drop_target: false,
             single_click: false,
-            glass: false,
         };
         let mut st = BoxUi {
             search: Some(SearchEdit {
@@ -1147,5 +1165,19 @@ mod tests {
         let c = color(Rgba(10, 20, 30, 200), 0.5);
         assert_eq!(c.a(), 100);
         assert_eq!(color(Rgba(1, 2, 3, 255), 2.0).a(), 255);
+    }
+
+    #[test]
+    fn title_opacity_is_its_own() {
+        let mut look = Appearance {
+            opacity: 0.8,
+            ..Appearance::default()
+        };
+        // Sans réglage : celle du fond.
+        assert_eq!(title_opacity(&look, 0.8), 0.8);
+        look.title_opacity = Some(1.0);
+        assert_eq!(title_opacity(&look, 0.8), 1.0);
+        // Souris ailleurs, fond à moitié : le titre baisse d'autant.
+        assert!((title_opacity(&look, 0.4) - 0.5).abs() < 1e-6);
     }
 }

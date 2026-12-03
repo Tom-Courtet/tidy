@@ -1,5 +1,5 @@
-//! Éditeur d'apparence d'une boîte (couleurs, opacité, titre, coins, verre, taille des
-//! icônes), avec un aperçu. Sert à l'apparence par défaut et à celle de chaque boîte.
+//! Éditeur d'apparence d'une boîte (couleurs, opacités du fond et du titre, titre,
+//! coins, taille des icônes), avec un aperçu. Sert à l'apparence par défaut et à celle de chaque boîte.
 
 use egui::{Color32, CornerRadius, Stroke, StrokeKind};
 use tidy_core::model::{Appearance, Rgba, TitleVisibility};
@@ -75,6 +75,23 @@ pub fn editor(ui: &mut egui::Ui, a: &mut Appearance, title: &str) -> Changed {
     }
     widgets::row_separator(ui);
 
+    // Opacité de la barre de titre : celle du fond tant qu'elle n'a pas été réglée.
+    let mut title_percent = (a.title_opacity.unwrap_or(a.opacity) * 100.0).round();
+    if widgets::setting_row(
+        ui,
+        icons::OPACITY,
+        t!("boxes_page.title_opacity"),
+        Some(t!("boxes_page.title_opacity_hint")),
+        |ui| {
+            ui.add(egui::Slider::new(&mut title_percent, 10.0..=100.0).suffix(" %"))
+                .changed()
+        },
+    ) {
+        a.title_opacity = Some(title_percent / 100.0);
+        changed.dragging = true;
+    }
+    widgets::row_separator(ui);
+
     widgets::setting_row(
         ui,
         icons::TITLE,
@@ -124,14 +141,6 @@ pub fn editor(ui: &mut egui::Ui, a: &mut Appearance, title: &str) -> Changed {
     }
     widgets::row_separator(ui);
 
-    changed.now |= widgets::setting_row(
-        ui,
-        icons::GLASS,
-        t!("boxes_page.glass"),
-        Some(t!("boxes_page.glass_hint")),
-        |ui| widgets::toggle(ui, &mut a.glass).changed(),
-    );
-    widgets::row_separator(ui);
     changed.now |= widgets::setting_row(ui, icons::BOX, t!("boxes_page.border"), None, |ui| {
         widgets::toggle(ui, &mut a.border).changed()
     });
@@ -151,14 +160,23 @@ pub fn preview(ui: &mut egui::Ui, a: &Appearance, title: &str) {
     );
     let desk = rect.shrink(16.0);
     let radius = CornerRadius::same(a.corner_radius.clamp(0.0, 40.0).round() as u8);
-    let mut bg = color(a.background).gamma_multiply(a.opacity.clamp(0.0, 1.0));
-    if a.glass {
-        bg = bg.lerp_to_gamma(Color32::from_white_alpha(bg.a()), 0.12);
-    }
-    painter.rect_filled(desk, radius, bg);
+    let bg = color(a.background).gamma_multiply(a.opacity.clamp(0.0, 1.0));
     let title_h = 22.0;
     let show_title = a.title_visibility == TitleVisibility::Always;
     let mut body = desk;
+    if show_title {
+        let below =
+            egui::Rect::from_min_max(egui::pos2(desk.left(), desk.top() + title_h), desk.max);
+        let below_radius = CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: radius.sw,
+            se: radius.se,
+        };
+        painter.rect_filled(below, below_radius, bg);
+    } else {
+        painter.rect_filled(desk, radius, bg);
+    }
     if show_title {
         let bar = egui::Rect::from_min_size(desk.min, egui::vec2(desk.width(), title_h));
         let bar_radius = CornerRadius {
@@ -167,7 +185,12 @@ pub fn preview(ui: &mut egui::Ui, a: &Appearance, title: &str) {
             sw: 0,
             se: 0,
         };
-        painter.rect_filled(bar, bar_radius, color(a.title_background));
+        let title_alpha = a.title_opacity.unwrap_or(a.opacity).clamp(0.0, 1.0);
+        painter.rect_filled(
+            bar,
+            bar_radius,
+            color(a.title_background).gamma_multiply(title_alpha),
+        );
         painter.text(
             bar.left_center() + egui::vec2(8.0, 0.0),
             egui::Align2::LEFT_CENTER,
