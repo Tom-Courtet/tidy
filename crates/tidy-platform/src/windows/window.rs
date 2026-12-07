@@ -73,6 +73,9 @@ thread_local! {
     /// [`put_at_bottom`] en cours : la sous-classe laisse passer `HWND_BOTTOM` au lieu de
     /// placer la fenêtre au-dessus des autres boîtes.
     static FORCE_BOTTOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`lift_over_desktop`] en cours : la sous-classe place la fenêtre juste au-dessus
+    /// du bureau, et non au-dessus des autres boîtes (qui sont peut-être encore en bas).
+    static LIFTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fenêtre du bureau de l'Explorateur si c'est la dernière fenêtre d'un autre processus
@@ -203,7 +206,19 @@ unsafe extern "system" fn keep_at_bottom(
         let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
         if pos.flags & SWP_NOZORDER == 0 {
             if state == OVER_DESKTOP {
-                pos.hwndInsertAfter = above_desktop();
+                if LIFTING.get() {
+                    pos.hwndInsertAfter = above_desktop();
+                } else {
+                    // Clic ou dépliage : devant les autres boîtes, toujours au-dessus du
+                    // bureau.
+                    match above_other_surfaces(hwnd) {
+                        Some(after) if after == HWND_BOTTOM => {
+                            pos.hwndInsertAfter = above_desktop()
+                        }
+                        Some(after) => pos.hwndInsertAfter = after,
+                        None => pos.flags |= SWP_NOZORDER,
+                    }
+                }
             } else if FORCE_BOTTOM.get() {
                 pos.hwndInsertAfter = HWND_BOTTOM;
             } else {
@@ -284,9 +299,32 @@ fn surfaces() -> Vec<HWND> {
         .collect()
 }
 
+/// Surfaces, de la plus haute à la plus basse dans la pile des fenêtres. Pour les
+/// déplacer toutes sans changer leur ordre (la dernière boîte cliquée reste devant).
+fn surfaces_top_down() -> Vec<HWND> {
+    let mut list = surfaces();
+    let mut rank = std::collections::HashMap::new();
+    // SAFETY: lectures de l'ordre des fenêtres, sans message envoyé.
+    let mut w = unsafe { GetTopWindow(std::ptr::null_mut()) };
+    // Borne de sécurité si la pile change en route.
+    for i in 0..100_000usize {
+        if w.is_null() {
+            break;
+        }
+        if list.contains(&w) {
+            rank.insert(w as usize, i);
+        }
+        // SAFETY: idem.
+        w = unsafe { GetWindow(w, GW_HWNDNEXT) };
+    }
+    list.sort_by_key(|h| rank.get(&(*h as usize)).copied().unwrap_or(usize::MAX));
+    list
+}
+
 /// Passe la surface juste au-dessus du bureau, et l'y maintient.
 fn lift_over_desktop(hwnd: HWND) {
     set_state(hwnd, OVER_DESKTOP);
+    LIFTING.set(true);
     // SAFETY: fenêtre de ce thread ; la sous-classe corrige la place demandée.
     unsafe {
         SetWindowPos(
@@ -299,6 +337,7 @@ fn lift_over_desktop(hwnd: HWND) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         )
     };
+    LIFTING.set(false);
 }
 
 /// Remet la surface tout en bas, et l'y maintient.
@@ -348,13 +387,21 @@ unsafe extern "system" fn on_foreground(
     }
     let desktop = is_desktop_window(hwnd);
     DESKTOP.store(if desktop { hwnd as usize } else { 0 }, Ordering::Relaxed);
-    for surface in surfaces() {
-        match state_of(surface) {
-            // Accès rapide (ou fenêtre sans notre sous-classe) : on n'y touche pas.
-            None | Some(RAISED) => {}
-            Some(_) if desktop => lift_over_desktop(surface),
-            Some(OVER_DESKTOP) => put_at_bottom(surface),
-            Some(_) => {}
+    // Accès rapide (ou fenêtre sans notre sous-classe) : on n'y touche pas. Ordre des
+    // boîtes gardé : de la plus basse à la plus haute pour les monter (chacune passe
+    // au-dessus des précédentes), de la plus haute à la plus basse pour les descendre.
+    let surfaces = surfaces_top_down();
+    if desktop {
+        for &surface in surfaces.iter().rev() {
+            if matches!(state_of(surface), Some(AT_BOTTOM | OVER_DESKTOP)) {
+                lift_over_desktop(surface);
+            }
+        }
+    } else {
+        for surface in surfaces {
+            if state_of(surface) == Some(OVER_DESKTOP) {
+                put_at_bottom(surface);
+            }
         }
     }
 }
