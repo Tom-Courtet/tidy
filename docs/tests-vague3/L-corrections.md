@@ -153,3 +153,12 @@ Journaux : `<données>\logs\`.
 - [ ] Plus d'option « Effet verre » ; les coins arrondis n'ont plus de petit carré clair.
 - [ ] Menu ☰ > Affichage > Compacter : « Vers le bas », « Vers la gauche », « Vers la droite », « Vers le haut » tassent les icônes de ce côté, sans trou, en passant à la ligne ou à la colonne suivante. « Non (cases libres) » revient aux cases libres d'avant.
 - [ ] Dispositions : enregistrer « Portable » et la lier à 2 écrans, « Bureau » à 3 écrans. Débrancher un écran : quelques secondes après, « Portable » s'applique ; le rebrancher : « Bureau » revient. Lier « Portable » à 3 : « Bureau » n'est plus lié.
+
+## Retours du 7 décembre
+
+- [ ] Clic droit sur le bureau vide (Windows 11 : « Afficher plus d'options », ou Maj + F10) : entrée « Afficher les boîtes cachées (Tidy) ». La choisir : les boîtes cachées apparaissent. Nouveau clic droit : l'entrée s'appelle « Cacher les boîtes cachées (Tidy) » et les recache.
+- [ ] Après avoir montré les boîtes cachées, relancer Tidy : elles restent montrées (le choix est gardé). Boîtes désactivées : l'entrée disparaît. Désinstaller : elle disparaît aussi.
+- [ ] Trois boîtes qui se chevauchent : cliquer tour à tour dans chacune (titre, icône, vide) ; celle qu'on clique passe **toujours** devant les deux autres, même si c'était déjà la dernière cliquée.
+- [ ] Puis cliquer sur le fond du bureau, passer sur une autre appli et revenir au bureau (ou Win+D deux fois) : la dernière boîte cliquée est toujours devant.
+- [ ] Enrouler et dérouler une boîte plusieurs fois (double-clic sur le titre, enroulement automatique), geler et dégeler une boîte, puis Alt+Tab : **aucune** boîte de Tidy dans la liste. Dans le Gestionnaire des tâches, rien de nouveau non plus.
+- [ ] Après ces enroulements, cliquer dans une autre boîte qui chevauche celle-ci : elle passe bien devant.
