@@ -1033,8 +1033,10 @@ impl Desktop {
     /// Boîte affichée sous `p` (coordonnées globales).
     /// La boîte a une fenêtre visible : pas cachée, ou montrée un moment par son
     /// raccourci.
+    /// Boîte montrée : pas cachée, ou boîtes cachées montrées (menu du bureau), ou
+    /// montrée un moment par son raccourci.
     fn is_shown(&self, b: &DeskBox) -> bool {
-        !b.hidden || self.raised_until.contains_key(&b.id)
+        !b.hidden || self.settings.show_hidden_boxes || self.raised_until.contains_key(&b.id)
     }
 
     /// Icônes du bureau du système lâchées en `at` : les éléments système (Corbeille,

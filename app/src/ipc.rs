@@ -48,6 +48,9 @@ pub enum Request {
     ToggleDesktop,
     /// Créer une boîte sous la souris (menu du bureau, `tidy --create-box`).
     CreateBox,
+    /// Montrer les boîtes cachées, ou les recacher (menu du bureau,
+    /// `tidy --toggle-hidden-boxes`).
+    ToggleHiddenBoxes,
     /// Modifier l'état du bureau (seul le processus du bureau écrit `desktop.json` ;
     /// l'agent relaie, ou applique lui-même si le bureau ne tourne pas).
     Desktop {

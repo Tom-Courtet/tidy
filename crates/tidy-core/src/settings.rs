@@ -233,6 +233,9 @@ pub struct Settings {
     pub vault: vault::VaultSettings,
     pub widgets: widgets::WidgetSettings,
     pub wallpaper: wallpaper::WallpaperSettings,
+    /// Boîtes cachées montrées quand même (menu du bureau « Afficher les boîtes
+    /// cachées », qui bascule).
+    pub show_hidden_boxes: bool,
 }
 
 impl Default for Settings {
@@ -254,6 +257,7 @@ impl Default for Settings {
             vault: Default::default(),
             widgets: Default::default(),
             wallpaper: Default::default(),
+            show_hidden_boxes: false,
         }
     }
 }

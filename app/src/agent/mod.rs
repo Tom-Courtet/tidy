@@ -49,6 +49,8 @@ enum UserEvent {
     OpenManager(Option<String>),
     ReloadSettings,
     ToggleDesktop,
+    /// Montrer les boîtes cachées, ou les recacher (menu du bureau).
+    ToggleHiddenBoxes,
     RestoreFinder,
     /// Les dispositions nommées ont changé : raccourcis et menu à refaire.
     LayoutsChanged,
@@ -115,6 +117,7 @@ pub fn run(store: Store, lock: ipc::InstanceLock, open_manager: bool) -> Result<
                     Ok(Response::Ok)
                 }
                 Request::ToggleDesktop => send(UserEvent::ToggleDesktop),
+                Request::ToggleHiddenBoxes => send(UserEvent::ToggleHiddenBoxes),
                 Request::CreateBox => {
                     bus.publish(Event::CreateBox { at: None });
                     Ok(Response::Ok)
@@ -234,19 +237,16 @@ impl App {
         log::info!("agent prêt (données : {})", self.store.root().display());
     }
 
-    /// Entrée « Créer une boîte » du menu contextuel du bureau (Windows).
+    /// Entrées de Tidy dans le menu contextuel du bureau (Windows).
     fn install_desktop_menu(&self) {
-        let create =
-            (self.settings.desktop_mode != DesktopMode::Off).then(|| t!("desktop.menu_create_box"));
-        // « Ouvrir Tidy » : toujours, même boîtes désactivées.
-        let open = Some(t!("desktop.menu_open_tidy"));
+        let menu = desktop_menu(&self.settings);
         // Vers la copie installée si elle existe (lot K), même si cet agent a été lancé
         // depuis un exécutable téléchargé.
         let result = match crate::install::Layout::from_env() {
             Some(layout) if layout.exe.is_file() => {
-                tidy_platform::install::set_desktop_menu_for(&layout.exe, create, open)
+                tidy_platform::install::set_desktop_menu_for(&layout.exe, menu)
             }
-            _ => tidy_platform::current().set_desktop_menu(create, open),
+            _ => tidy_platform::current().set_desktop_menu(menu),
         };
         if let Err(e) = result {
             log::warn!("menu du bureau : {e:#}");
@@ -335,7 +335,9 @@ impl App {
             }
         }
         self.bus.publish(Event::SettingsChanged);
-        if old.language != self.settings.language || old.desktop_mode != self.settings.desktop_mode
+        if old.language != self.settings.language
+            || old.desktop_mode != self.settings.desktop_mode
+            || old.show_hidden_boxes != self.settings.show_hidden_boxes
         {
             self.install_desktop_menu();
         }
@@ -479,6 +481,17 @@ impl ApplicationHandler<UserEvent> for App {
                 self.refresh_tray();
             }
             UserEvent::ReloadSettings => self.reload_settings(),
+            UserEvent::ToggleHiddenBoxes => self.save_settings(|s| {
+                s.show_hidden_boxes = !s.show_hidden_boxes;
+                log::info!(
+                    "boîtes cachées {}",
+                    if s.show_hidden_boxes {
+                        "montrées"
+                    } else {
+                        "recachées"
+                    }
+                );
+            }),
             UserEvent::RestoreFinder => self.save_settings(|s| {
                 if s.desktop_mode == DesktopMode::Managed {
                     s.desktop_mode = DesktopMode::Overlay;
@@ -510,5 +523,22 @@ impl ApplicationHandler<UserEvent> for App {
                 _ => {}
             },
         }
+    }
+}
+
+/// Entrées de Tidy dans le menu contextuel du bureau, selon les réglages.
+pub fn desktop_menu(settings: &Settings) -> tidy_platform::DesktopMenu<'static> {
+    let boxes = settings.desktop_mode != DesktopMode::Off;
+    tidy_platform::DesktopMenu {
+        create_box: boxes.then(|| t!("desktop.menu_create_box")),
+        // « Ouvrir Tidy » : toujours, même boîtes désactivées.
+        open: Some(t!("desktop.menu_open_tidy")),
+        hidden_boxes: boxes.then(|| {
+            if settings.show_hidden_boxes {
+                t!("desktop.menu_hide_hidden_boxes")
+            } else {
+                t!("desktop.menu_show_hidden_boxes")
+            }
+        }),
     }
 }
