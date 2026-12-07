@@ -24,7 +24,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tidy_core::settings::DesktopMode;
 use tidy_core::{Settings, Store};
 use tidy_platform::LoginState;
 use tidy_platform::install::{self as sys, RegValue};
@@ -300,8 +299,7 @@ fn register(layout: &Layout, settings: &Settings) -> Result<()> {
     if settings.launch_at_login || platform.login_item() == LoginState::On {
         sys::set_login_for(&layout.exe).context("démarrage avec Windows")?;
     }
-    let create = (settings.desktop_mode != DesktopMode::Off).then(|| t!("desktop.menu_create_box"));
-    sys::set_desktop_menu_for(&layout.exe, create, Some(t!("desktop.menu_open_tidy")))
+    sys::set_desktop_menu_for(&layout.exe, crate::agent::desktop_menu(settings))
         .context("menu du bureau")?;
     Ok(())
 }
@@ -450,7 +448,7 @@ pub fn uninstall(store: &Store) -> UninstallReport {
     }
 
     // 3. Entrées du système (le menu du bureau n'existe que sous Windows).
-    let menu = platform.set_desktop_menu(None, None);
+    let menu = platform.set_desktop_menu(tidy_platform::DesktopMenu::default());
     if cfg!(windows) || menu.is_err() {
         report.check(t!("finish.step_desktop_menu"), menu);
     }

@@ -203,3 +203,16 @@ Journaux : `%APPDATA%\Tidy\data\logs\` (ou le dossier de données affiché dans 
 - [ ] Changer un réglage dans la fenêtre principale pendant que « Ranger ici » est utilisé sur une boîte : aucun des deux changements n'est perdu.
 - [ ] Fond d'écran vidéo : au démarrage de session, le lecteur démarre (pas d'arrêt « pas de réponse » dans le journal ; au pire « état du fond : … nouvel essai »).
 - [ ] Le dossier de données ne garde pas de fichiers `*.tmp-*` de plus d'une heure, ni plus de 3 copies `*.bad-*` par fichier ; `logs\` garde au plus 14 jours et 10 rapports `crash-*.txt`.
+
+## Retours du 3 décembre
+
+- [ ] Rester une ou deux minutes sur une autre appli, puis revenir au bureau : les boîtes gardent leurs vraies icônes (pas de pictogrammes par défaut qui se rechargent un à un).
+- [ ] Changer l'icône d'un raccourci rangé (Propriétés > Changer d'icône > OK) : la boîte montre la nouvelle icône en quelques secondes, sans relancer Tidy.
+- [ ] Menu ☰ > Règles > Ranger ici… : cocher puis décocher plusieurs catégories à la suite, menu ouvert ; aucun plantage, les coches suivent. Échap ou clic ailleurs le ferme.
+- [ ] Cliquer une icône dans une boîte, puis le fond du bureau (ou une autre fenêtre) : l'icône n'est plus sélectionnée.
+- [ ] Deux boîtes qui se chevauchent, l'une enroulée : la déplier (double-clic sur le titre ou survol avec l'enroulement automatique) la fait passer devant l'autre. Cliquer dans la boîte du dessous la fait passer devant à son tour ; les applis restent au-dessus des boîtes.
+- [ ] Accès rapide puis retour : les boîtes repassent sous les applis.
+- [ ] Apparence d'une boîte : « Opacité de la barre de titre » à 100 % et fond à 30 % : le titre reste plein, le fond transparent. Souris ailleurs (opacité « souris ailleurs » plus basse) : les deux baissent ensemble.
+- [ ] Plus d'option « Effet verre » ; les coins arrondis n'ont plus de petit carré clair.
+- [ ] Menu ☰ > Affichage > Compacter : « Vers le bas », « Vers la gauche », « Vers la droite », « Vers le haut » tassent les icônes de ce côté, sans trou, en passant à la ligne ou à la colonne suivante. « Non (cases libres) » revient aux cases libres d'avant.
+- [ ] Dispositions : enregistrer « Portable » et la lier à 2 écrans, « Bureau » à 3 écrans. Débrancher un écran : quelques secondes après, « Portable » s'applique ; le rebrancher : « Bureau » revient. Lier « Portable » à 3 : « Bureau » n'est plus lié.

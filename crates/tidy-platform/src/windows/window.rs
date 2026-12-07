@@ -15,7 +15,11 @@
 //!    y maintient) ; dès qu'une autre appli passe au premier plan, elles retournent tout
 //!    en bas.
 //!
-//! Plus `WS_EX_TOOLWINDOW` : ni barre des tâches, ni Alt+Tab.
+//! Plus `WS_EX_TOOLWINDOW` : ni barre des tâches, ni Alt+Tab. La sous-classe le remet
+//! à chaque changement de style : winit réécrit tout le style étendu dès qu'un de ses
+//! propres réglages change (redimensionnable ou non, quand une boîte se plie ou se
+//! déplie), et l'effaçait. La boîte apparaissait alors dans Alt+Tab, et les autres
+//! boîtes ne la reconnaissaient plus pour passer devant elle.
 //!
 //! Pourquoi pas de propriétaire `Progman` (l'ancien réglage) : une relation
 //! propriétaire entre deux processus **attache leurs files d'entrée**. Si l'Explorateur
@@ -38,10 +42,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EnumThreadWindows, FindWindowW, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE,
     GWLP_HWNDPARENT, GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowTextW, GetWindowThreadProcessId, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, IsWindow,
-    IsWindowVisible, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_NCDESTROY, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST,
+    IsWindowVisible, STYLESTRUCT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCDESTROY, WM_STYLECHANGING,
+    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_sys::core::BOOL;
 
@@ -177,7 +181,8 @@ fn above_desktop() -> HWND {
 
 /// Sous-classe : toute remontée dans la pile devient « tout en bas » ([`AT_BOTTOM`]) ou
 /// « juste au-dessus du bureau » ([`OVER_DESKTOP`]) ; libre pendant un accès rapide
-/// ([`RAISED`], voir [`raise`]). Retirée à la destruction de la fenêtre.
+/// ([`RAISED`], voir [`raise`]). Garde aussi `WS_EX_TOOLWINDOW`. Retirée à la
+/// destruction de la fenêtre.
 unsafe extern "system" fn keep_at_bottom(
     hwnd: HWND,
     msg: u32,
@@ -186,6 +191,12 @@ unsafe extern "system" fn keep_at_bottom(
     _id: usize,
     state: usize,
 ) -> LRESULT {
+    if msg == WM_STYLECHANGING && wparam as isize == GWL_EXSTYLE as isize && lparam != 0 {
+        // SAFETY: pour WM_STYLECHANGING, `lparam` pointe sur la STYLESTRUCT que le
+        // système nous laisse modifier.
+        let style = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
+        style.styleNew = (style.styleNew | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+    }
     if msg == WM_WINDOWPOSCHANGING && lparam != 0 && state != RAISED {
         // SAFETY: pour WM_WINDOWPOSCHANGING, `lparam` pointe sur la WINDOWPOS que le
         // système nous laisse modifier.
@@ -482,8 +493,8 @@ fn above_other_surfaces(hwnd: HWND) -> Option<HWND> {
     }
 }
 
-/// Boîte qu'on déplie : devant les autres boîtes (la sous-classe choisit la place,
-/// voir [`above_other_surfaces`]), sans l'activer.
+/// Boîte qu'on déplie ou qu'on clique : devant les autres boîtes (la sous-classe
+/// choisit la place, voir [`above_other_surfaces`]), sans l'activer.
 pub fn bring_forward(hwnd: HWND) {
     // SAFETY: `hwnd` est une fenêtre vivante de ce thread (trouvée par son titre).
     unsafe {

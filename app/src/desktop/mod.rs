@@ -1069,8 +1069,10 @@ impl Desktop {
     /// Boîte affichée sous `p` (coordonnées globales).
     /// La boîte a une fenêtre visible : pas cachée, ou montrée un moment par son
     /// raccourci.
+    /// Boîte montrée : pas cachée, ou boîtes cachées montrées (menu du bureau), ou
+    /// montrée un moment par son raccourci.
     fn is_shown(&self, b: &DeskBox) -> bool {
-        !b.hidden || self.raised_until.contains_key(&b.id)
+        !b.hidden || self.settings.show_hidden_boxes || self.raised_until.contains_key(&b.id)
     }
 
     /// Icônes du bureau du système lâchées en `at` : les éléments système (Corbeille,
@@ -2177,6 +2179,11 @@ impl eframe::App for Desktop {
                 .zip(outer)
                 .map(|(g, o)| g.translated(o.min.to_vec2()));
             pressed |= res.pressed;
+            // Cliquée : devant les autres boîtes, même si elle était déjà la fenêtre
+            // active (Windows ne la remonte alors pas de lui-même).
+            if res.pressed && win.placed {
+                tidy_platform::current().bring_surface_forward(&win.title);
+            }
             released |= res.released;
             if res.hovered {
                 win.last_hover = Instant::now();

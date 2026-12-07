@@ -101,8 +101,8 @@ impl DesktopPlatform for WindowsPlatform {
         desktop::watch_double_click(on_double_click)
     }
 
-    fn set_desktop_menu(&self, create_box: Option<&str>, open: Option<&str>) -> Result<()> {
-        registry::set_desktop_menu(create_box, open)
+    fn set_desktop_menu(&self, menu: crate::DesktopMenu<'_>) -> Result<()> {
+        registry::set_desktop_menu(menu)
     }
 
     fn desktop_icon_positions(&self) -> Option<&'static dyn tidy_core::icon_stash::DesktopIcons> {

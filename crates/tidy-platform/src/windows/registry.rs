@@ -19,13 +19,15 @@ use windows_sys::Win32::System::Registry::{
 };
 
 use super::{from_wide, wide};
-use crate::LoginState;
+use crate::{DesktopMenu, LoginState};
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Tidy";
 const MENU: &str = r"Software\Classes\DesktopBackground\Shell\TidyCreateBox";
 /// Entrée « Ouvrir Tidy » du menu du bureau.
 const MENU_OPEN: &str = r"Software\Classes\DesktopBackground\Shell\TidyOpen";
+/// Entrée « Afficher / Cacher les boîtes cachées » du menu du bureau.
+const MENU_HIDDEN: &str = r"Software\Classes\DesktopBackground\Shell\TidyHiddenBoxes";
 
 /// Clé ouverte (ou créée), fermée à la fin de `f`.
 fn with_key<T>(path: &str, access: u32, create: bool, f: impl FnOnce(HKEY) -> T) -> Result<T> {
@@ -158,25 +160,25 @@ pub(super) fn icon_location(exe: &Path) -> String {
     }
 }
 
-pub fn set_desktop_menu(create_box: Option<&str>, open: Option<&str>) -> Result<()> {
-    if create_box.is_none() && open.is_none() {
-        delete_tree(MENU).context("retrait du menu du bureau")?;
-        return delete_tree(MENU_OPEN).context("retrait du menu du bureau");
+pub fn set_desktop_menu(menu: DesktopMenu<'_>) -> Result<()> {
+    if menu == DesktopMenu::default() {
+        for key in [MENU, MENU_OPEN, MENU_HIDDEN] {
+            delete_tree(key).context("retrait du menu du bureau")?;
+        }
+        return Ok(());
     }
-    set_desktop_menu_for(&exe()?, create_box, open)
+    set_desktop_menu_for(&exe()?, menu)
 }
 
-/// Entrées du menu du bureau, vers l'exécutable `exe` : « Créer une boîte » et
-/// « Ouvrir Tidy » (`None` : entrée retirée).
-pub fn set_desktop_menu_for(
-    exe: &Path,
-    create_box: Option<&str>,
-    open: Option<&str>,
-) -> Result<()> {
-    set_entry(MENU, exe, create_box, "--create-box")?;
+/// Entrées du menu du bureau, vers l'exécutable `exe` (`None` : entrée retirée).
+/// L'Explorateur relit le registre à chaque ouverture du menu : un libellé changé
+/// s'affiche aussitôt.
+pub fn set_desktop_menu_for(exe: &Path, menu: DesktopMenu<'_>) -> Result<()> {
+    set_entry(MENU, exe, menu.create_box, "--create-box")?;
     // Sans argument : si Tidy tourne, il montre sa fenêtre principale ; sinon il
     // démarre et l'ouvre.
-    set_entry(MENU_OPEN, exe, open, "")
+    set_entry(MENU_OPEN, exe, menu.open, "")?;
+    set_entry(MENU_HIDDEN, exe, menu.hidden_boxes, "--toggle-hidden-boxes")
 }
 
 /// Une entrée du menu du bureau : libellé, icône de Tidy, commande `exe args`.

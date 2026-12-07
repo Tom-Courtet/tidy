@@ -90,20 +90,16 @@ pub fn create_shortcut(
     }
 }
 
-/// Entrées « Créer une boîte » et « Ouvrir Tidy » du menu du bureau (`None` :
-/// retirée), vers l'exécutable `exe` (et non celui qui tourne).
-pub fn set_desktop_menu_for(
-    exe: &Path,
-    create_box: Option<&str>,
-    open: Option<&str>,
-) -> Result<()> {
+/// Entrées de Tidy dans le menu du bureau (`None` : retirée), vers l'exécutable `exe`
+/// (et non celui qui tourne).
+pub fn set_desktop_menu_for(exe: &Path, menu: crate::DesktopMenu<'_>) -> Result<()> {
     #[cfg(windows)]
     {
-        crate::windows::registry::set_desktop_menu_for(exe, create_box, open)
+        crate::windows::registry::set_desktop_menu_for(exe, menu)
     }
     #[cfg(not(windows))]
     {
-        let _ = (exe, create_box, open);
+        let _ = (exe, menu);
         Ok(())
     }
 }

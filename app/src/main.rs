@@ -40,6 +40,8 @@ Usage :
   tidy --search [texte]   lanceur de recherche rapide
   tidy --wallpaper        fonds d'écran animés (lancé par l'agent)
   tidy --create-box       crée une boîte sous la souris (menu du bureau)
+  tidy --toggle-hidden-boxes
+                          montre les boîtes cachées, ou les recache (menu du bureau)
   tidy --toggle-desktop   masque ou montre le bureau (boîtes et icônes)
   tidy --organize         range tout le bureau selon les règles (démarrage rapide si
                           aucune boîte) ; --organize-new : seulement les non affectés
@@ -67,6 +69,7 @@ enum Role {
     Wallpaper,
     RestoreFinder,
     CreateBox,
+    ToggleHiddenBoxes,
     ToggleDesktop,
     Organize { all: bool },
     UndoOrganize,
@@ -89,6 +92,7 @@ fn parse_role(arg: Option<&str>) -> Option<Role> {
         Some("--wallpaper") => Role::Wallpaper,
         Some("--restore-finder" | "--restore-desktop") => Role::RestoreFinder,
         Some("--create-box") => Role::CreateBox,
+        Some("--toggle-hidden-boxes") => Role::ToggleHiddenBoxes,
         Some("--toggle-desktop") => Role::ToggleDesktop,
         Some("--organize") => Role::Organize { all: true },
         Some("--organize-new") => Role::Organize { all: false },
@@ -186,6 +190,13 @@ fn main() -> Result<()> {
             }
         },
         Role::CreateBox => match ipc::request(&store, &Request::CreateBox) {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                eprintln!("Tidy ne tourne pas : lance-le d'abord.");
+                std::process::exit(1);
+            }
+        },
+        Role::ToggleHiddenBoxes => match ipc::request(&store, &Request::ToggleHiddenBoxes) {
             Ok(_) => Ok(()),
             Err(_) => {
                 eprintln!("Tidy ne tourne pas : lance-le d'abord.");
@@ -329,6 +340,10 @@ mod tests {
             Some(Role::RestoreFinder)
         );
         assert_eq!(parse_role(Some("--install")), Some(Role::Install));
+        assert_eq!(
+            parse_role(Some("--toggle-hidden-boxes")),
+            Some(Role::ToggleHiddenBoxes)
+        );
         assert_eq!(parse_role(Some("--uninstall")), Some(Role::Uninstall));
         assert_eq!(parse_role(Some("--nimporte")), None);
     }

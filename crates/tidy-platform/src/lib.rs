@@ -47,6 +47,19 @@ pub enum LoginState {
 }
 
 /// Niveau d'une fenêtre posée sur le bureau.
+/// Entrées de Tidy dans le menu contextuel du bureau (Windows) : `Some(libellé)` pour
+/// l'ajouter, `None` pour la retirer. `DesktopMenu::default()` les retire toutes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesktopMenu<'a> {
+    /// « Créer une boîte » (`tidy --create-box`).
+    pub create_box: Option<&'a str>,
+    /// « Ouvrir Tidy » (`tidy`, qui montre la fenêtre principale).
+    pub open: Option<&'a str>,
+    /// « Afficher les boîtes cachées » ou « Cacher les boîtes cachées »
+    /// (`tidy --toggle-hidden-boxes`).
+    pub hidden_boxes: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceLevel {
     /// Juste au-dessus des icônes du bureau, sous toutes les fenêtres des applis :
@@ -129,10 +142,8 @@ pub trait DesktopPlatform: Send + Sync {
     /// messages). `false` si ce n'est pas disponible sur cet OS.
     fn watch_desktop_double_click(&self, on_double_click: Callback) -> bool;
 
-    /// Ajoute (`Some(libellé)`) ou retire (`None`) les entrées du menu contextuel du
-    /// bureau : « Créer une boîte » (`tidy --create-box`) et « Ouvrir Tidy » (`tidy`,
-    /// qui montre la fenêtre principale).
-    fn set_desktop_menu(&self, create_box: Option<&str>, open: Option<&str>) -> Result<()>;
+    /// Ajoute ou retire les entrées du menu contextuel du bureau (voir [`DesktopMenu`]).
+    fn set_desktop_menu(&self, menu: DesktopMenu<'_>) -> Result<()>;
 
     /// Positions des icônes du bureau du système, pour masquer les icônes rangées en
     /// les déplaçant hors de l'écran (Windows). `None` si ce n'est pas possible ici.
