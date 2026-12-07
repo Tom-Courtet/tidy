@@ -2132,6 +2132,11 @@ impl eframe::App for Desktop {
                 .zip(outer)
                 .map(|(g, o)| g.translated(o.min.to_vec2()));
             pressed |= res.pressed;
+            // Cliquée : devant les autres boîtes, même si elle était déjà la fenêtre
+            // active (Windows ne la remonte alors pas de lui-même).
+            if res.pressed && win.placed {
+                tidy_platform::current().bring_surface_forward(&win.title);
+            }
             released |= res.released;
             if res.hovered {
                 win.last_hover = Instant::now();
