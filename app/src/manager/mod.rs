@@ -126,6 +126,17 @@ impl Page {
     }
 }
 
+/// Icône de la barre de titre : le logo seul, sans la tuile noire de l'icône de l'appli
+/// (illisible réduite à 16 pixels), comme le logo de l'en-tête (`tools/gen_icon.py`).
+fn window_icon() -> egui::IconData {
+    const SIDE: u32 = 32;
+    egui::IconData {
+        rgba: include_bytes!("../../../assets/icon_window.rgba").to_vec(),
+        width: SIDE,
+        height: SIDE,
+    }
+}
+
 pub fn run(store: Store, page: Option<Page>) -> Result<()> {
     let settings: Settings = store.load();
     crate::lang::apply(settings.language);
@@ -154,6 +165,7 @@ pub fn run(store: Store, page: Option<Page>) -> Result<()> {
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Tidy")
+            .with_icon(window_icon())
             .with_inner_size([1000.0, 700.0])
             .with_min_inner_size([760.0, 520.0]),
         persist_window: false,

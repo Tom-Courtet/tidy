@@ -8,7 +8,9 @@ violettes, sur un carré arrondi noir. Même dessin que `widgets::paint_logo`
 Sorties (dans assets/) :
 - icon.png      256×256, pour le README
 - icon.ico      16 à 64 px en DIB, 256 px en PNG (exe Windows, plus tard)
-- icon_64.rgba  64×64 RGBA brut, icône de fenêtre chargée par eframe
+- icon_64.rgba  64×64 RGBA brut, icône de la zone de notification (Windows)
+- icon_window.rgba  32×32 RGBA brut, logo seul (sans tuile) : icône de la barre de
+  titre de la fenêtre principale, identique au logo de son en-tête
 - icon_mac_256.rgba  256×256 RGBA brut avec la marge de la grille d'Apple
 - icon.icns     icône du bundle macOS (via `iconutil`, tailles 16 à 1024)
 
@@ -55,12 +57,17 @@ def logo(gx, gy):
     return BORDER
 
 
+def sample_logo(u, v, _size):
+    """Le logo seul, sans tuile : lisible en petit (barre de titre, 16 à 24 px)."""
+    color = logo((u - 0.02) / 0.96 * 48, (v - 0.02) / 0.96 * 48)
+    return (*color, 255) if color else (0, 0, 0, 0)
+
+
 def sample(u, v, size):
     """Couleur RGBA au point (u, v) de [0, 1]² pour une icône de `size` pixels."""
     if size <= 24:
         # Petites tailles : le logo seul, sans tuile, pour rester lisible.
-        color = logo((u - 0.02) / 0.96 * 48, (v - 0.02) / 0.96 * 48)
-        return (*color, 255) if color else (0, 0, 0, 0)
+        return sample_logo(u, v, size)
     if not inside_rounded_rect(u, v, 0.02, 0.02, 0.98, 0.98, 0.22):
         return (0, 0, 0, 0)
     # Bordure fine.
@@ -173,6 +180,7 @@ def main():
     ]
     (out / "icon.ico").write_bytes(ico(entries))
     (out / "icon_64.rgba").write_bytes(rendered[64])
+    (out / "icon_window.rgba").write_bytes(render(32, sample_logo))
     (out / "icon_mac_256.rgba").write_bytes(render(256, sample_mac))
     if shutil.which("iconutil"):
         with tempfile.TemporaryDirectory() as tmp:
