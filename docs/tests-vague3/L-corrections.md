@@ -231,3 +231,11 @@ Cause : bogue d'egui (0.37 et 0.38). Quand le contenu d'une zone défilante dép
 - [ ] Sur le PC concerné : fenêtre principale > Dispositions, plusieurs fois, en cliquant aussi sur le bord droit de la page : plus de plantage (pas de nouveau `crash-manager-*.txt` dans `logs`).
 - [ ] Agrandir et rétrécir la fenêtre principale autour de la hauteur où la page tient tout juste, puis cliquer sur le bord droit : pas de plantage.
 - [ ] Boîte dont le contenu tient tout juste (redimensionner par le bas) : cliquer sur le bord droit du contenu ne la fait pas planter ; une boîte bien plus pleine garde sa barre de défilement.
+
+## Retours du 9/12 : boîtes après un débranchement d'écran
+Cause : Tidy prenait pour un geste de l'utilisateur ce que fait Windows. En débranchant un écran, Windows déplace lui-même les fenêtres (souvent empilées) ; en passant d'un écran à 125 % à un écran à 100 %, il les redimensionne. Tidy enregistrait ces cadres comme des positions choisies : boîtes qui grossissent d'un branchement à l'autre, ou qui se chevauchent. Désormais, un changement de cadre n'est retenu qu'après un appui sur la boîte ; sinon la boîte reprend sa place, et une boîte sans place sur les écrans restants va à une place libre.
+- [ ] Trois écrans (un à 125 %) : débrancher puis rebrancher l'écran à 125 %, cinq fois de suite : les boîtes reprennent leur place et leur taille d'avant, sans grossir.
+- [ ] Débrancher un écran qui porte des boîtes : elles arrivent sur les écrans restants sans se chevaucher entre elles ni avec les autres.
+- [ ] Rebrancher : chaque boîte revient à la place qu'elle avait sur cet écran.
+- [ ] Déplacer et redimensionner une boîte à la souris, lentement (plus de 5 s) : la nouvelle place est gardée après un redémarrage de Tidy.
+- [ ] Journal `desktop.log` : les lignes « boîte bougée par le système, remise en place » n'apparaissent qu'au moment des branchements, jamais après un geste à la souris.
