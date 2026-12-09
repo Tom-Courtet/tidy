@@ -2416,7 +2416,8 @@ mod tests {
         assert_eq!(next, 2);
         // La suivante ne chevauche ni l'une ni l'autre.
         let second = free_default_rect(&screens, &[occupied[0], first], &mut next);
-        assert!(!second.intersects(&first) && !second.intersects(&occupied[0]));
+        assert!(!second.intersects(&first));
+        assert!(!second.intersects(&occupied[0]));
     }
 
     /// L'agent demande l'arrêt du bureau (boîtes désactivées) par un message que le
