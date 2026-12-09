@@ -225,3 +225,9 @@ Journaux : `%APPDATA%\Tidy\data\logs\` (ou le dossier de données affiché dans 
 - [ ] Puis cliquer sur le fond du bureau, passer sur une autre appli et revenir au bureau (ou Win+D deux fois) : la dernière boîte cliquée est toujours devant.
 - [ ] Enrouler et dérouler une boîte plusieurs fois (double-clic sur le titre, enroulement automatique), geler et dégeler une boîte, puis Alt+Tab : **aucune** boîte de Tidy dans la liste. Dans le Gestionnaire des tâches, rien de nouveau non plus.
 - [ ] Après ces enroulements, cliquer dans une autre boîte qui chevauche celle-ci : elle passe bien devant.
+
+## Retours du 9/12 : plantage en ouvrant Dispositions
+Cause : bogue d'egui (0.37 et 0.38). Quand le contenu d'une zone défilante dépasse la zone d'une fraction de point, la poignée de la barre en occupe toute la longueur, et un appui sur la barre fait planter (« min > max, or either was NaN. min = 56.8, max = 56.799988 »). Tidy cache maintenant la barre dans ce cas, pour toutes ses zones défilantes.
+- [ ] Sur le PC concerné : fenêtre principale > Dispositions, plusieurs fois, en cliquant aussi sur le bord droit de la page : plus de plantage (pas de nouveau `crash-manager-*.txt` dans `logs`).
+- [ ] Agrandir et rétrécir la fenêtre principale autour de la hauteur où la page tient tout juste, puis cliquer sur le bord droit : pas de plantage.
+- [ ] Boîte dont le contenu tient tout juste (redimensionner par le bas) : cliquer sur le bord droit du contenu ne la fait pas planter ; une boîte bien plus pleine garde sa barre de défilement.

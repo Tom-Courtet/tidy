@@ -17,6 +17,7 @@ use tidy_integrations::weather::{
     Condition, Forecast, OpenMeteo, Place, TempUnit, WeatherProvider,
 };
 use tidy_ui::theme::Typo;
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme, widgets};
 
 use crate::online::{self, error_notice, net_error_text};
@@ -293,7 +294,7 @@ impl Widget for WeatherWidget {
             ui.add_space(2.0);
             egui::ScrollArea::horizontal()
                 .id_salt("heures")
-                .show(ui, |ui| {
+                .show_guarded(ui, |ui| {
                     ui.horizontal(|ui| {
                         for h in f.hours.iter().step_by(2).take(12) {
                             ui.vertical(|ui| {

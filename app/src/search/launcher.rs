@@ -15,6 +15,7 @@ use tidy_core::category::{Category, classify_by_extension};
 use tidy_core::events::Event;
 use tidy_core::settings::Settings;
 use tidy_search::{Config, Engine, Hit, Query, Recents, Tab};
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme, widgets};
 
 use super::SIZE;
@@ -667,7 +668,7 @@ impl Launcher {
         }
         let px = (ICON_SIZE * ctx.pixels_per_point()).round() as u32;
         let mut chosen: Option<(RowAction, usize)> = None;
-        let output = scroll.show_rows(ui, ROW_HEIGHT, count, |ui, range| {
+        let output = scroll.show_rows_guarded(ui, ROW_HEIGHT, count, |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for i in range {
                 if let Some(action) = self.row_ui(ui, i, px) {

@@ -18,6 +18,7 @@ use tidy_integrations::ai::{
 };
 use tidy_integrations::secret::{self, SecretError, SecretStore};
 use tidy_integrations::task::{Polled, Task, Waker};
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme, widgets};
 
 use crate::online::{self, net_error_text};
@@ -553,7 +554,7 @@ impl Widget for AiChatWidget {
             .min_scrolled_height(conversation_height)
             .stick_to_bottom(true)
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_guarded(ui, |ui| {
                 if self.messages.is_empty() {
                     match self.key {
                         KeyState::Missing => {

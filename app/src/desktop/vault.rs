@@ -36,6 +36,7 @@ use tidy_core::rules::ItemInfo;
 use tidy_core::settings::vault::VaultSettings;
 use tidy_core::{DesktopState, Store};
 use tidy_platform::SessionEvent;
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme, widgets};
 use tidy_vault::{
     FileVault, RecoveryKey, Secret, VaultBackend, VaultError, VaultItem, Zeroizing, check_password,
@@ -685,7 +686,7 @@ impl VaultBox {
         let busy = self.busy.is_some();
         egui::ScrollArea::vertical()
             .auto_shrink([false, true])
-            .show(&mut child, |ui| {
+            .show_guarded(&mut child, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     if !self.exists {

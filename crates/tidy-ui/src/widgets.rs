@@ -1,9 +1,10 @@
 //! Petits widgets partagés (repris de Tappy et Soundy) : logo, textes d'aide, boutons
 //! pleins, choix, pastilles de couleur, confirmation, cartes.
 
+use egui::scroll_area::{ScrollAreaOutput, ScrollBarVisibility};
 use egui::{
-    Align2, Button, Color32, CornerRadius, Id, Key, Label, Modifiers, Response, RichText, Sense,
-    Stroke, StrokeKind, Ui,
+    Align2, Button, Color32, CornerRadius, Id, Key, Label, Modifiers, Response, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui,
 };
 
 use crate::theme::{self, Typo};
@@ -568,9 +569,92 @@ pub fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+/// Contenu qui dépasse sa zone défilante de moins que ce jeu (en points) : rien à faire
+/// défiler, la barre est cachée (voir [`ScrollAreaExt`]).
+const NEARLY_FITS: f32 = 1.0;
+/// Zone défilante plus courte (en points) : barre cachée, sa poignée n'y tiendrait pas.
+const MIN_SCROLL_BAR: f32 = 32.0;
+
+/// Zones défilantes protégées d'un plantage d'egui (0.37 et 0.38) : quand le contenu
+/// dépasse la zone d'une fraction de point, la poignée de la barre en occupe toute la
+/// longueur, et un appui sur la barre fait paniquer un `clamp` (« min > max », minimum
+/// et maximum égaux à un arrondi près). Dans ce cas, rien n'est à faire défiler : la
+/// barre est cachée. Même chose pour une zone trop courte pour sa poignée. Toutes les
+/// zones défilantes de Tidy passent par ici.
+pub trait ScrollAreaExt {
+    /// Comme `ScrollArea::show`.
+    fn show_guarded<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R>;
+
+    /// Comme `ScrollArea::show_rows` : `rows` lignes de `height` points.
+    fn show_rows_guarded<R>(
+        self,
+        ui: &mut Ui,
+        height: f32,
+        rows: usize,
+        add: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
+    ) -> ScrollAreaOutput<R>;
+}
+
+impl ScrollAreaExt for ScrollArea {
+    fn show_guarded<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R> {
+        guarded(self, ui, |s, ui| s.show(ui, add))
+    }
+
+    fn show_rows_guarded<R>(
+        self,
+        ui: &mut Ui,
+        height: f32,
+        rows: usize,
+        add: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
+    ) -> ScrollAreaOutput<R> {
+        guarded(self, ui, |s, ui| s.show_rows(ui, height, rows, add))
+    }
+}
+
+/// Affiche `scroll`, barre cachée si l'image précédente l'a jugée risquée.
+fn guarded<R>(
+    scroll: ScrollArea,
+    ui: &mut Ui,
+    show: impl FnOnce(ScrollArea, &mut Ui) -> ScrollAreaOutput<R>,
+) -> ScrollAreaOutput<R> {
+    // Même place dans l'interface à chaque image : même clé.
+    let key = ui.next_auto_id().with("barre de défilement risquée");
+    let risky = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let scroll = if risky {
+        scroll.scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+    } else {
+        scroll
+    };
+    let output = show(scroll, ui);
+    let risky = risky_bar(output.content_size, output.inner_rect.size());
+    ui.data_mut(|d| d.insert_temp(key, risky));
+    output
+}
+
+/// La barre de défilement risque-t-elle le plantage d'egui ? Sur un axe où le contenu
+/// dépasse : il dépasse à peine, ou la zone est trop courte pour la poignée.
+fn risky_bar(content: egui::Vec2, inner: egui::Vec2) -> bool {
+    (0..2).any(|d| {
+        let over = content[d] - inner[d];
+        over > 0.0 && (over < NEARLY_FITS || inner[d] < MIN_SCROLL_BAR)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::truncate;
+
+    #[test]
+    fn scroll_bar_hidden_when_content_barely_overflows() {
+        let v = egui::vec2;
+        // Le cas du plantage : un contenu plus grand d'un cheveu.
+        assert!(risky_bar(v(300.0, 400.001), v(300.0, 400.0)));
+        // Zone trop courte pour la poignée.
+        assert!(risky_bar(v(300.0, 200.0), v(300.0, 20.0)));
+        // Contenu qui tient, ou qui dépasse vraiment : barre normale.
+        assert!(!risky_bar(v(300.0, 380.0), v(300.0, 400.0)));
+        assert!(!risky_bar(v(300.0, 800.0), v(300.0, 400.0)));
+    }
 
     #[test]
     fn truncate_adds_an_ellipsis() {
