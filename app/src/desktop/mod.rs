@@ -77,6 +77,14 @@ const SAVE_DELAY: Duration = Duration::from_millis(400);
 const HOTKEY_RAISE: Duration = Duration::from_secs(4);
 /// Au-delà, on cesse d'attendre que la fenêtre prenne le cadre demandé.
 const EXPECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Après un appui sur une boîte, durée pendant laquelle un changement de son cadre vient
+/// de l'utilisateur (déplacement, redimensionnement) ; prolongée à chaque changement.
+/// Au-delà, c'est Windows qui l'a bougée (écran débranché, changement d'échelle). Large :
+/// pendant qu'on fait glisser une boîte, le système la déplace sans que Tidy le voie à
+/// chaque instant. Un changement d'écrans ou un placement par Tidy l'annule.
+const USER_MOVE_WINDOW: Duration = Duration::from_secs(20);
+/// Essais pour remettre à sa place une boîte bougée par Windows.
+const MAX_FIX_TRIES: u8 = 2;
 /// Fenêtre native pas encore trouvée par le système : nouvel essai après ce délai
 /// (jamais à chaque image : sans synchronisation verticale, un cœur à 100 %).
 const PLACE_RETRY: Duration = Duration::from_millis(100);
@@ -385,6 +393,12 @@ struct BoxWindow {
     raise_pending: bool,
     /// Fenêtre visible au passage précédent.
     was_visible: bool,
+    /// Jusqu'à quand un changement de cadre vient de l'utilisateur (appui récent sur la
+    /// boîte, voir [`USER_MOVE_WINDOW`]).
+    user_until: Option<Instant>,
+    /// Remises en place après un changement de cadre venu de Windows, depuis le dernier
+    /// placement.
+    fix_tries: u8,
 }
 
 impl BoxWindow {
@@ -661,6 +675,8 @@ impl Desktop {
                     applied_step: None,
                     raise_pending: false,
                     was_visible: false,
+                    user_until: None,
+                    fix_tries: 0,
                 }
             });
             if let BoxKind::Portal { path } = &b.kind {
@@ -987,21 +1003,39 @@ impl Desktop {
             ResolutionPolicy::Nothing if always => ResolutionPolicy::RememberPerResolution,
             policy => policy,
         };
-        for (i, b) in self.state.boxes.iter().enumerate() {
+        // D'abord les boîtes qui ont une place (enregistrée, ou laissée où elle est), puis
+        // celles qui n'en ont pas sur ces écrans : à une place libre, sans chevauchement.
+        let mut occupied: Vec<Rect> = Vec::new();
+        let mut targets: Vec<(BoxId, Option<Rect>)> = Vec::new();
+        for b in &self.state.boxes {
             let Some(win) = self.windows.get_mut(&b.id) else {
                 continue;
             };
-            if policy == ResolutionPolicy::Nothing
-                && self
-                    .screens
-                    .iter()
-                    .any(|s| s.frame.contains(center(win.current)))
-            {
+            win.fix_tries = 0;
+            win.user_until = None;
+            let on_screen = self
+                .screens
+                .iter()
+                .any(|s| s.frame.contains(center(win.current)));
+            if policy == ResolutionPolicy::Nothing && on_screen {
+                occupied.push(win.shown(&self.screens));
                 continue;
             }
             let rect = resolve_placement(&b.placement, &self.screens, policy)
-                .map(|(_, r)| r)
-                .unwrap_or_else(|| default_rect(&self.screens, i));
+                .map(|(_, r)| r);
+            occupied.extend(rect);
+            targets.push((b.id, rect));
+        }
+        let mut next = 0;
+        for (id, rect) in targets {
+            let rect = rect.unwrap_or_else(|| {
+                let free = free_default_rect(&self.screens, &occupied, &mut next);
+                occupied.push(free);
+                free
+            });
+            let Some(win) = self.windows.get_mut(&id) else {
+                continue;
+            };
             win.current = rect;
             let shown = win.shown(&self.screens);
             move_window(&self.ctx, win, shown);
@@ -1164,13 +1198,31 @@ impl Desktop {
                 } else {
                     rect
                 };
-                if !near(full, win.current) && win.placed {
+                let now = Instant::now();
+                let moved = !near(full, win.current) && win.placed;
+                let by_user = win.user_until.is_some_and(|until| now <= until);
+                if moved && by_user {
                     if win.moved_at.is_none() {
                         win.move_origin = Some(win.current);
                     }
                     win.current = full;
-                    win.moved_at = Some(Instant::now());
+                    win.moved_at = Some(now);
                     win.shift = shift;
+                    win.user_until = Some(now + USER_MOVE_WINDOW);
+                    win.fix_tries = 0;
+                } else if moved && win.fix_tries < MAX_FIX_TRIES {
+                    // Bougée par Windows (écran débranché, passage à une autre échelle) :
+                    // pas une position choisie. Rien n'est enregistré, et la boîte reprend
+                    // sa place (et sa taille, que le changement d'échelle a pu fausser).
+                    // Écrans en train de changer : `screens_changed` la replacera.
+                    let settled = tidy_platform::current().screens() == self.screens;
+                    if settled {
+                        win.fix_tries += 1;
+                        let title = &win.title;
+                        log::info!("boîte bougée par le système, remise en place : {title}");
+                        let shown = win.shown(&self.screens);
+                        move_window(&self.ctx, win, shown);
+                    }
                 }
             }
         }
@@ -1179,8 +1231,15 @@ impl Desktop {
         }
         win.moved_at = None;
         let origin = win.move_origin.take();
-        self.screens = tidy_platform::current().screens();
-        if self.screens.is_empty() {
+        let screens = tidy_platform::current().screens();
+        if screens.is_empty() {
+            return;
+        }
+        // Écrans changés pendant le mouvement (écran débranché ou rebranché) : la boîte a
+        // pu être bougée par Windows. Rien n'est enregistré, les boîtes sont replacées
+        // pour les nouveaux écrans.
+        if screens != self.screens {
+            self.screens_changed(screens);
             return;
         }
         let Some(win) = self.windows.get(&id) else {
@@ -1982,6 +2041,22 @@ fn screen_at(screens: &[Screen], p: Point) -> Screen {
         .clone()
 }
 
+/// Première place par défaut ([`default_rect`]) à partir du rang `*next` qui ne chevauche
+/// aucun cadre de `occupied` ; `*next` passe au rang suivant. Sans place libre : celle
+/// du rang `*next`.
+fn free_default_rect(screens: &[Screen], occupied: &[Rect], next: &mut usize) -> Rect {
+    /// Rangs essayés au plus.
+    const TRIES: usize = 64;
+    let first = *next;
+    let free = (first..first + TRIES)
+        .map(|i| (i, default_rect(screens, i)))
+        .find(|(_, r)| !occupied.iter().any(|o| o.intersects(r)));
+    let fallback = || (first, default_rect(screens, first));
+    let (i, rect) = free.unwrap_or_else(fallback);
+    *next = i + 1;
+    rect
+}
+
 /// Place par défaut de la `i`-ième boîte sans position : en colonnes depuis le coin en
 /// haut à droite de l'écran principal, sans chevauchement (écart de 10 points).
 fn default_rect(screens: &[Screen], i: usize) -> Rect {
@@ -2179,6 +2254,9 @@ impl eframe::App for Desktop {
                 .zip(outer)
                 .map(|(g, o)| g.translated(o.min.to_vec2()));
             pressed |= res.pressed;
+            if res.pressed {
+                win.user_until = Some(Instant::now() + USER_MOVE_WINDOW);
+            }
             // Cliquée : devant les autres boîtes, même si elle était déjà la fenêtre
             // active (Windows ne la remonte alors pas de lui-même).
             if res.pressed && win.placed {
@@ -2319,6 +2397,28 @@ impl eframe::App for Desktop {
 mod tests {
     use super::*;
 
+    #[test]
+    fn boxes_without_a_place_avoid_the_others() {
+        let frame = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let screens = [Screen {
+            id: tidy_core::screen::ScreenId("A".into()),
+            name: "A".into(),
+            frame,
+            visible_frame: frame,
+            scale: 1.0,
+            primary: true,
+        }];
+        // Une boîte qui a sa place occupe déjà la première place par défaut.
+        let occupied = [default_rect(&screens, 0)];
+        let mut next = 0;
+        let first = free_default_rect(&screens, &occupied, &mut next);
+        assert_eq!(first, default_rect(&screens, 1));
+        assert_eq!(next, 2);
+        // La suivante ne chevauche ni l'une ni l'autre.
+        let second = free_default_rect(&screens, &[occupied[0], first], &mut next);
+        assert!(!second.intersects(&first) && !second.intersects(&occupied[0]));
+    }
+
     /// L'agent demande l'arrêt du bureau (boîtes désactivées) par un message que le
     /// bureau reconnaît.
     #[test]
@@ -2390,6 +2490,8 @@ mod tests {
             applied_step: None,
             raise_pending: false,
             was_visible: false,
+            user_until: None,
+            fix_tries: 0,
         };
         assert_eq!(
             win.shown(&[]),
