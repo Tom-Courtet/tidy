@@ -37,6 +37,7 @@ use anyhow::Result;
 use tidy_core::category::Category;
 use tidy_core::events::Event;
 use tidy_core::{BoxId, DeskBox, DesktopCommand, DesktopState, Settings, Store};
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme, widgets};
 
 use crate::ipc::{self, Request, Response, Status};
@@ -467,7 +468,7 @@ impl eframe::App for Manager {
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
-                        .show(ui, |ui| onboarding::show(self, ui));
+                        .show_guarded(ui, |ui| onboarding::show(self, ui));
                 });
             self.flush(&ctx);
             return;
@@ -491,7 +492,7 @@ impl eframe::App for Manager {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
-                    .show(ui, |ui| pages::show(self, ui));
+                    .show_guarded(ui, |ui| pages::show(self, ui));
             });
         pages::confirmation(self, &ctx);
         self.flush(&ctx);

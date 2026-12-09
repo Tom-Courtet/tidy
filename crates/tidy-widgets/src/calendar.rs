@@ -26,6 +26,7 @@ use tidy_integrations::ics::{Occurrence, When, day_start};
 use tidy_integrations::net::host_of;
 use tidy_integrations::secret::{NamedKeyring, SecretStore};
 use tidy_integrations::task::{Polled, Task};
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme, widgets};
 
 use crate::online::{self, error_notice, net_error_text};
@@ -555,7 +556,7 @@ impl CalendarWidget {
         egui::ScrollArea::vertical()
             .id_salt("jour")
             .max_height(ui.available_height().max(60.0))
-            .show(ui, |ui| {
+            .show_guarded(ui, |ui| {
                 for it in &day_items {
                     event_row(ui, it, self.color(it.calendar), &tz);
                 }
@@ -585,7 +586,7 @@ impl CalendarWidget {
         egui::ScrollArea::vertical()
             .id_salt("agenda")
             .max_height(ui.available_height().max(60.0))
-            .show(ui, |ui| {
+            .show_guarded(ui, |ui| {
                 let mut day = today;
                 while day < end {
                     let todays: Vec<&Item> = items

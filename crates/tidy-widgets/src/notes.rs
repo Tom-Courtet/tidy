@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, CornerRadius, RichText, Ui};
 use jiff::{Timestamp, ZonedDateTime};
 use serde::{Deserialize, Serialize};
-use tidy_ui::widgets::SWATCHES;
+use tidy_ui::widgets::{SWATCHES, ScrollAreaExt};
 use tidy_ui::{icons, t, theme, widgets};
 use uuid::Uuid;
 
@@ -382,7 +382,7 @@ impl Widget for NoteWidget {
         let changed = egui::ScrollArea::vertical()
             .id_salt(id.with("défilement"))
             .auto_shrink(false)
-            .show(&mut child, |ui| {
+            .show_guarded(&mut child, |ui| {
                 ui.add_sized(
                     ui.available_size(),
                     egui::TextEdit::multiline(&mut note.text)

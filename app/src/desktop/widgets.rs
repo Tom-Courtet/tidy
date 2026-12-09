@@ -39,6 +39,7 @@ use tidy_core::settings::ResolutionPolicy;
 use tidy_core::settings::widgets::WidgetSettings;
 use tidy_core::{DesktopCommand, DesktopState, Settings, Store};
 use tidy_platform::SurfaceLevel;
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme, widgets};
 use tidy_widgets::{PINNED_KEY, Widget, WidgetAction, WidgetCx};
 use uuid::Uuid;
@@ -1017,7 +1018,7 @@ fn draw_panel(
         Panel::Settings => {
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
-                .show(ui, |ui| {
+                .show_guarded(ui, |ui| {
                     if widget.settings_ui(ui, cx) {
                         st.settings_changed = true;
                     }

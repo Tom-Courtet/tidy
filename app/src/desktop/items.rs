@@ -22,6 +22,7 @@ use tidy_core::model::{
 use tidy_core::rules::ItemInfo;
 use tidy_core::sort::{DateGroup, date_group_in, sort_items};
 use tidy_core::store::desktop_file_name;
+use tidy_ui::widgets::ScrollAreaExt;
 use tidy_ui::{icons, t, theme};
 
 use super::action::Action;
@@ -476,7 +477,7 @@ pub fn show(
     let visible_h = ui.available_height();
     egui::ScrollArea::vertical()
         .auto_shrink(false)
-        .show(ui, |ui| {
+        .show_guarded(ui, |ui| {
             let width = ui.available_width();
             for section in sections {
                 if let Some(g) = section.group {
